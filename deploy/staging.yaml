@@ -1,0 +1,58 @@
+# One long-lived coordinator; configure the image and Secret before staging use.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-coordinator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: catalog-coordinator}
+  template:
+    metadata:
+      labels: {app: catalog-coordinator}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: coordinator
+          image: catalog-coordinator:0.1.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef: {name: catalog-coordinator-staging}
+          env:
+            - {name: COORDINATOR_ENV, value: staging}
+            - {name: GIT_REMOTE, value: "https://github.com/amirrosami/catalogs.git"}
+            - {name: GIT_BRANCH, value: main}
+            - {name: TABLE_ROOT, value: "s3://catalog-coordinator-test/staging"}
+            - {name: POLL_SECONDS, value: "5"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+          livenessProbe:
+            httpGet: {path: /health/live, port: http}
+          volumeMounts:
+            - {name: cache, mountPath: /tmp}
+      volumes:
+        - name: cache
+          emptyDir: {}
+---
+# Expose the review API within the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-coordinator
+spec:
+  selector: {app: catalog-coordinator}
+  ports:
+    - {port: 8080, targetPort: http}

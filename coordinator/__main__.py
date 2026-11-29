@@ -1,0 +1,47 @@
+"""Start the service or preview a pinned catalog revision using read-only native inspection."""
+
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import uvicorn
+
+from .api import build_api
+from .catalog import GitCatalog
+from .delta import DeltaMigrator, StorageBoundary
+from .service import Coordinator
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    subs = parser.add_subparsers(dest="command", required=True)
+    server = subs.add_parser("serve")
+    server.add_argument("--port", type=int, default=8080)
+    preview = subs.add_parser("plan")
+    for option in ("repo", "branch", "sha", "env", "root", "resource"):
+        preview.add_argument("--" + option, required=True)
+    args = parser.parse_args()
+    if args.command == "serve":
+        uvicorn.run(build_api(Coordinator.from_env()), host="0.0.0.0", port=args.port)
+        return
+    with TemporaryDirectory() as cache:
+        git = GitCatalog(args.repo, args.branch, Path(cache))
+        head = git.fetch()
+        if args.sha not in git.run("rev-list", "--first-parent", head).splitlines():
+            parser.error("SHA must be a full first-parent commit of the selected branch")
+        catalog = git.snapshot(args.sha)
+        boundary = StorageBoundary(args.root)
+        boundary.validate_catalog(catalog)
+        manifest = catalog[args.resource]
+        adapter = DeltaMigrator(boundary)
+        plan = adapter.plan(args.env, args.sha, manifest, None)
+        print(
+            json.dumps(
+                {"preview": True, "digest": plan.fingerprint, "plan": plan.model_dump()}, indent=2
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()

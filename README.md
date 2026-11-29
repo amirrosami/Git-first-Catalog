@@ -1,0 +1,88 @@
+# Git-first catalog deployment coordinator
+
+Edit a complete Delta table definition in Git, review the plan generated against the live table, and let the coordinator execute the approved operations. The first release covers physical Delta migrations in an isolated, single-writer staging environment.
+
+The application and its desired state live in separate repositories. The SMS demo on the catalog repository’s main branch creates a two-column table. Its example change adds one nullable string field. [Desired-state repository](https://github.com/amirrosami/catalogs) · [Sample catalog change](https://github.com/amirrosami/catalogs/pull/1)
+
+## Run a read-only preview
+
+Use Python 3.12, Git, and credentials with read/list access to the target storage. For the published SMS fixture, configure the intended S3-compatible endpoint and make the isolated test bucket available. A missing bucket or inaccessible prefix produces a blocked result.
+
+```bash
+python -m pip install -e .
+catalog_repo=https://github.com/amirrosami/catalogs.git
+catalog_sha=$(git ls-remote "$catalog_repo" refs/heads/main | cut -f1)
+catalog-coordinator plan --repo "$catalog_repo" --branch main --sha "$catalog_sha" \
+  --env staging --root s3://catalog-coordinator-test/staging --resource sms.sourcing.demo
+```
+
+The preview reads the specified revision and native Delta metadata. It reports the actual state, reasons, risk, exact operations, their before/after states, and the semantic plan digest. The service also checks durable ownership and deployment history when creating its authoritative review.
+
+## Run the coordinator
+
+Install the package as above, configure the environment, then run `catalog-coordinator serve`. It applies its Alembic ledger revision at startup, polls the configured Git branch, and serves the review API on port 8080. PostgreSQL must be reachable and the coordinator’s dedicated database user must be able to create ledger tables. Limit callers to your staging network and terminate TLS at your ingress or proxy.
+
+| Setting | Meaning |
+|---|---|
+| `DATABASE_URL` | SQLAlchemy PostgreSQL URL using the `postgresql+psycopg` driver. Supply through a secret. |
+| `COORDINATOR_ENV` | Stable environment identifier, e.g. `staging`. The ledger binds it to a Git repository and branch. |
+| `GIT_REMOTE`, `GIT_BRANCH` | Readable Git URL and approved branch. Protect this branch in your Git provider. For private repos, provide read-only Git credentials through the runtime. Keep credentials out of the URL. |
+| `TABLE_ROOT` | Canonical permitted prefix, e.g. `s3://catalog-coordinator-test/staging`, or an absolute, symlink-free local directory for development. Each table must be a descendant. |
+| `REVIEWER_TOKENS` | JSON object mapping reviewer names to distinct bearer tokens of at least 24 characters each. Mount via your secret manager. The server derives the actor from the token. |
+| `WRITES_ENABLED` | Defaults to false. Set to `true` for a dedicated staging target when ready to execute individually reviewed plans. |
+| `POLL_SECONDS`, `GIT_CACHE` | Optional poll/worker interval (default 5 seconds) and writable bare repository directory (default `/tmp/catalog.git`). Use a dedicated cache per deployment. |
+| Storage settings | The Delta client and S3 listing client must point to the same endpoint and identity. Set `AWS_ENDPOINT_URL`, region and standard AWS credentials through the runtime. Configure conditional writes for the storage implementation. Use `AWS_ALLOW_HTTP=true` only for an isolated HTTP emulator. |
+
+For Kubernetes, build the included Dockerfile, publish the image to your registry, set that image reference in `deploy/staging.yaml`, and supply the Secret named `catalog-coordinator-staging`. The Deployment runs one non-root replica, mounts a writable Git cache, and publishes health probes and an internal Service. Select a dedicated prefix with no external writers for this pilot. Ceph/Spark concurrency qualification is a separate milestone.
+
+## Review an actual plan
+
+1. Call `GET /releases`, then `GET /releases/{id}` to find the job for a resource.
+2. Call `GET /jobs/{id}`. Inspect the pinned SHA, digest, operations, prerequisites, and any block reason.
+3. For a job in `WAITING_APPROVAL`, send the exact environment, SHA, digest, and decision to `POST /jobs/{id}/review`. A stale decision receives HTTP 409. All operator endpoints accept `Authorization: Bearer <reviewer-token>`.
+4. Follow the job until `VERIFIED`. `GET /resources/{resource}` shows both the latest work and the last verified native table ID, managed state, and Git revision.
+
+Example review request body (substitute values from the response):
+
+```json
+{"env":"staging","sha":"<full Git SHA>","digest":"<plan digest>","approve":true}
+```
+
+### Execution and recovery
+
+| Status | What to do |
+|---|---|
+| `QUEUED` | Check dependencies and earlier unresolved work for the same resource. |
+| `BLOCKED` | Inspect the reason. Correct the declaration or the environmental issue. Approval applies only to supported plans. Removing a file records a retirement review. |
+| `READY` | An authorized worker can execute once writes are enabled. |
+| `STALE` | Preconditions changed before the first write. Submit `POST /jobs/{id}/replan` with the old environment, SHA, and digest to generate a new work record and review. The previous evidence stays available. |
+| `RECOVERY_REQUIRED` | Inspect attempt history, the native ID, current metadata, and Delta history. `POST /jobs/{id}/recover` can recheck a known effect. If an attempt has no proven effect, the operator may set `writer_quiescent: true` **after confirming** the previous writer has stopped. A retry also requires the exact prior state and is limited to one additional attempt. Other cases require manual investigation. |
+| `SUPERSEDED` | Follow the linked replacement job. Approval for the old job is obsolete. |
+| `VERIFIED` | The coordinator verified the complete managed physical state. Downstream catalog visibility and Spark promotion belong to the later operational milestone. |
+
+Each write uses a durable attempt ID as Delta commit metadata. After a crash, the worker checks the native identity, full expected intermediate state, and matching commit marker before advancing. A base Delta version can increase from a data append without changing the metadata fingerprint. Native history must remain accessible for automatic proof. PostgreSQL advisory locks coordinate this pilot’s workers. External Delta writers require separate qualification.
+
+## Supported catalog contract
+
+Each regular YAML file under `catalogs/delta/` declares one `platform.example.io/v1` `DeltaTable`. Use a stable `metadata.id`, logical catalog/namespace/name, `spec.location`, and an ordered column list. Optional `metadata.dependsOn` contains resource IDs from the same revision. The loader validates duplicates, overlapping locations, missing dependencies, and cycles. Subsequent polling follows first-parent branch history. A history rewrite stops intake and requires operator investigation.
+
+The pilot creates an empty table, appends nullable top-level primitive or decimal columns, and sets vetted Delta properties. It targets basic Delta reader/writer protocol 1/2. The allowed retention expression is `interval N days` with N from 30 to 99999. The pilot recognizes disabled Change Data Feed. Enabling CDF, changing existing types or nullability, dropping columns, moving tables, removing managed properties, and changing partitions produce blocked plans. Existing nested schemas can be inspected and compared. A requested feature outside the writable set blocks the complete plan. Unmanaged native properties are preserved.
+
+Manifest changes can reach PostgreSQL, Git, and Delta at different times. The ledger keeps the observed Git head, enqueued head, and per-resource verified SHA separately. An invalid revision is recorded. The next valid revision compares against the last valid snapshot. `GET /metrics` exposes work counts and polling, queue, and verification age. Readiness and liveness are available at `/health/ready` and `/health/live`.
+
+## Tests and component map
+
+```bash
+python -m pip install -e '.[test]'
+python -m pytest -q
+```
+
+On supported Linux/Python 3.12 systems the tests can start a temporary PostgreSQL process. To use your own disposable PostgreSQL database, set `TEST_DATABASE_URL`; the suite applies its schema and uses an isolated environment ID per test. Tests use real Git repositories, Delta commits, and HTTP review handlers. The crash test exits a second process immediately after a native commit, then verifies that restart produces exactly one effect per operation.
+
+| Module | Responsibility |
+|---|---|
+| `catalog.py`, `models.py` | Read immutable Git blobs, validate manifests and dependencies, and represent typed plans. |
+| `planner.py`, `delta.py` | Compare desired and actual metadata, classify capability, apply native operations, and inspect commit evidence. |
+| `schema.py`, `ledger.py`, `migrations/` | Persist intake, release membership, physical bindings, reviews and attempts. |
+| `worker.py` | Serialize execution, recheck preconditions, verify results, and recover interrupted work. |
+| `service.py`, `api.py`, `__main__.py` | Run polling and execution independently, expose the operator API, and provide the preview CLI. |
