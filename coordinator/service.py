@@ -1,13 +1,11 @@
 """Run independent Git polling and execution loops around a durable PostgreSQL queue."""
 
-import json
 import logging
-import os
 import threading
 import time
-from pathlib import Path
 
 from .catalog import GitCatalog
+from .config import CoordinatorConfig
 from .delta import DeltaMigrator, StorageBoundary
 from .ledger import Ledger
 from .worker import ExecutionWorker
@@ -37,29 +35,16 @@ class Coordinator:
         self.loop_errors = {}
 
     @classmethod
-    def from_env(cls):
-        get = os.environ.__getitem__
-        reviewers = json.loads(get("REVIEWER_TOKENS"))
-        if (
-            not isinstance(reviewers, dict)
-            or not reviewers
-            or len(set(reviewers.values())) != len(reviewers)
-            or any(not k or not isinstance(v, str) or len(v) < 24 for k, v in reviewers.items())
-        ):
-            raise ValueError("configure unique reviewer tokens of at least 24 characters")
-        catalog = GitCatalog(
-            get("GIT_REMOTE"), get("GIT_BRANCH"), Path(os.getenv("GIT_CACHE", "/tmp/catalog.git"))
-        )
-        interval = float(os.getenv("POLL_SECONDS", "5"))
-        if interval < 0.1:
-            raise ValueError("POLL_SECONDS must be at least 0.1")
+    def from_config(cls, config: CoordinatorConfig):
+        reviewers = config.reviewers()
+        database_url = config.read_secret(config.database_url_file)
         return cls(
-            catalog,
-            Ledger(get("DATABASE_URL"), get("COORDINATOR_ENV")),
-            StorageBoundary(get("TABLE_ROOT")),
+            GitCatalog(config.git_remote, config.git_branch, config.git_cache),
+            Ledger(database_url, config.environment),
+            StorageBoundary(config.table_root, config.s3),
             reviewers,
-            os.getenv("WRITES_ENABLED") == "true",
-            interval,
+            config.writes_enabled,
+            config.poll_seconds,
         )
 
     def poll(self):

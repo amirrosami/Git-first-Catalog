@@ -9,6 +9,7 @@ import uvicorn
 
 from .api import build_api
 from .catalog import GitCatalog
+from .config import DEFAULT_CONFIG, CoordinatorConfig
 from .delta import DeltaMigrator, StorageBoundary
 from .service import Coordinator
 
@@ -17,13 +18,21 @@ def main():
     parser = argparse.ArgumentParser()
     subs = parser.add_subparsers(dest="command", required=True)
     server = subs.add_parser("serve")
-    server.add_argument("--port", type=int, default=8080)
+    server.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config.json")
+    server.add_argument("--port", type=int, help="Override the port in config.json")
     preview = subs.add_parser("plan")
     for option in ("repo", "branch", "sha", "env", "root", "resource"):
         preview.add_argument("--" + option, required=True)
     args = parser.parse_args()
     if args.command == "serve":
-        uvicorn.run(build_api(Coordinator.from_env()), host="0.0.0.0", port=args.port)
+        try:
+            config = CoordinatorConfig.load(args.config)
+            service = Coordinator.from_config(config)
+        except ValueError as exc:
+            parser.error(str(exc))
+        uvicorn.run(
+            build_api(service), host="0.0.0.0", port=config.port if args.port is None else args.port
+        )
         return
     with TemporaryDirectory() as cache:
         git = GitCatalog(args.repo, args.branch, Path(cache))

@@ -20,20 +20,33 @@ The preview reads the specified revision and native Delta metadata. It reports t
 
 ## Run the coordinator
 
-Install the package as above, configure the environment, then run `catalog-coordinator serve`. It applies its Alembic ledger revision at startup, polls the configured Git branch, and serves the review API on port 8080. PostgreSQL must be reachable and the coordinator’s dedicated database user must be able to create ledger tables. Limit callers to your staging network and terminate TLS at your ingress or proxy.
+Edit [deploy/config.json](deploy/config.json) in this repository to configure the pod. The Deployment reads the file at `/etc/catalog-coordinator/config.json` on startup. The Git repository, branch, environment, storage root, polling interval, API port, and write switch all come from this file.
 
-| Setting | Meaning |
+| JSON property | Use |
 |---|---|
-| `DATABASE_URL` | SQLAlchemy PostgreSQL URL using the `postgresql+psycopg` driver. Supply through a secret. |
-| `COORDINATOR_ENV` | Stable environment identifier, e.g. `staging`. The ledger binds it to a Git repository and branch. |
-| `GIT_REMOTE`, `GIT_BRANCH` | Readable Git URL and approved branch. Protect this branch in your Git provider. For private repos, provide read-only Git credentials through the runtime. Keep credentials out of the URL. |
-| `TABLE_ROOT` | Canonical permitted prefix, e.g. `s3://catalog-coordinator-test/staging`, or an absolute, symlink-free local directory for development. Each table must be a descendant. |
-| `REVIEWER_TOKENS` | JSON object mapping reviewer names to distinct bearer tokens of at least 24 characters each. Mount via your secret manager. The server derives the actor from the token. |
-| `WRITES_ENABLED` | Defaults to false. Set to `true` for a dedicated staging target when ready to execute individually reviewed plans. |
-| `POLL_SECONDS`, `GIT_CACHE` | Optional poll/worker interval (default 5 seconds) and writable bare repository directory (default `/tmp/catalog.git`). Use a dedicated cache per deployment. |
-| Storage settings | The Delta client and S3 listing client must point to the same endpoint and identity. Set `AWS_ENDPOINT_URL`, region and standard AWS credentials through the runtime. Configure conditional writes for the storage implementation. Use `AWS_ALLOW_HTTP=true` only for an isolated HTTP emulator. |
+| `environment` | Stable environment ID for the PostgreSQL ledger. |
+| `git_remote`, `git_branch`, `git_cache` | Desired-state repository, approved branch, and writable bare Git cache. Protect the branch in your Git provider. |
+| `table_root` | Permitted S3 prefix or absolute, symlink-free local directory. Each table must be a descendant. |
+| `poll_seconds`, `port` | Polling interval and HTTP listener port. If you change the port in Kubernetes, update the named container port in the Deployment too. |
+| `writes_enabled` | Defaults to JSON boolean `false`. Set to `true` to allow individually reviewed operations in the isolated staging environment. |
+| `database_url_file`, `reviewer_tokens_file` | Paths to the PostgreSQL connection URL and reviewer-token JSON. Relative file paths resolve from the configuration file's directory. |
+| `s3` | Optional storage properties. Set `endpoint_url` and `region` for your Ceph endpoint, and `conditional_put` for the tested commit configuration. `allow_http` can enable an isolated HTTP test endpoint. An empty object uses the SDK defaults. |
 
-For Kubernetes, build the included Dockerfile, publish the image to your registry, set that image reference in `deploy/staging.yaml`, and supply the Secret named `catalog-coordinator-staging`. The Deployment runs one non-root replica, mounts a writable Git cache, and publishes health probes and an internal Service. Select a dedicated prefix with no external writers for this pilot. Ceph/Spark concurrency qualification is a separate milestone.
+**Kubernetes.** Build and publish the image, set its reference in [deploy/staging.yaml](deploy/staging.yaml), and provide the existing Secret `catalog-coordinator-staging`. Its `DATABASE_URL` key contains a SQLAlchemy URL using the `postgresql+psycopg` driver. Its `REVIEWER_TOKENS` key contains a JSON object mapping each reviewer name to a unique token of at least 24 characters. The pod mounts both as read-only files. For storage access, use the runtime identity or the Secret's optional `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` keys.
+
+```bash
+kubectl apply -k deploy/
+```
+
+Kustomize generates a ConfigMap from `deploy/config.json`. Editing the JSON and applying the directory again updates the Deployment's ConfigMap reference and rolls the pod. Restart the Deployment after rotating the mounted credentials. PostgreSQL must be reachable and its dedicated user must be able to create the ledger tables.
+
+**Local run.** Copy the JSON, set the paths to local credential files, and start the service with:
+
+```bash
+catalog-coordinator serve --config ./config.json
+```
+
+The service validates the file before polling Git or starting a migration. The read-only preview command above can still run independently of the pod configuration.
 
 ## Review an actual plan
 
@@ -85,4 +98,4 @@ On supported Linux/Python 3.12 systems the tests can start a temporary PostgreSQ
 | `planner.py`, `delta.py` | Compare desired and actual metadata, classify capability, apply native operations, and inspect commit evidence. |
 | `schema.py`, `ledger.py`, `migrations/` | Persist intake, release membership, physical bindings, reviews and attempts. |
 | `worker.py` | Serialize execution, recheck preconditions, verify results, and recover interrupted work. |
-| `service.py`, `api.py`, `__main__.py` | Run polling and execution independently, expose the operator API, and provide the preview CLI. |
+| `config.py`, `service.py`, `api.py`, `__main__.py` | Load pod settings, run polling and execution independently, expose the operator API, and provide the preview CLI. |

@@ -23,14 +23,18 @@ spec:
         - name: coordinator
           image: catalog-coordinator:0.1.0
           imagePullPolicy: IfNotPresent
-          envFrom:
-            - secretRef: {name: catalog-coordinator-staging}
+          args: ["--config", "/etc/catalog-coordinator/config.json"]
+          # SDK credentials can also be supplied by the runtime identity.
           env:
-            - {name: COORDINATOR_ENV, value: staging}
-            - {name: GIT_REMOTE, value: "https://github.com/amirrosami/catalogs.git"}
-            - {name: GIT_BRANCH, value: main}
-            - {name: TABLE_ROOT, value: "s3://catalog-coordinator-test/staging"}
-            - {name: POLL_SECONDS, value: "5"}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: catalog-coordinator-staging, key: AWS_ACCESS_KEY_ID, optional: true}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: catalog-coordinator-staging, key: AWS_SECRET_ACCESS_KEY, optional: true}
+            - name: AWS_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef: {name: catalog-coordinator-staging, key: AWS_SESSION_TOKEN, optional: true}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -43,9 +47,20 @@ spec:
             httpGet: {path: /health/live, port: http}
           volumeMounts:
             - {name: cache, mountPath: /tmp}
+            - {name: config, mountPath: /etc/catalog-coordinator, readOnly: true}
+            - {name: credentials, mountPath: /var/run/secrets/catalog-coordinator, readOnly: true}
       volumes:
         - name: cache
           emptyDir: {}
+        - name: config
+          configMap: {name: catalog-coordinator-config}
+        - name: credentials
+          secret:
+            secretName: catalog-coordinator-staging
+            defaultMode: 0440
+            items:
+              - {key: DATABASE_URL, path: DATABASE_URL}
+              - {key: REVIEWER_TOKENS, path: REVIEWER_TOKENS}
 ---
 # Expose the review API within the cluster.
 apiVersion: v1

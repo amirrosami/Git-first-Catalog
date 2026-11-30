@@ -11,6 +11,7 @@ import boto3
 from deltalake import CommitProperties, DeltaTable, Schema
 from deltalake.exceptions import DeltaProtocolError, TableNotFoundError
 
+from .config import S3Config
 from .models import Manifest, Operation, Plan, PropertyPolicy, Snapshot
 from .planner import DeltaPlanner
 
@@ -23,7 +24,8 @@ class Migrator(Protocol):
 
 
 class StorageBoundary:
-    def __init__(self, root: str):
+    def __init__(self, root: str, s3: S3Config | None = None):
+        self.s3 = s3 or S3Config()
         self.root = self.canonical(root.rstrip("/"))
 
     @staticmethod
@@ -66,7 +68,11 @@ class StorageBoundary:
     def occupied(self, location: str) -> bool:
         if location.startswith("s3://"):
             uri = urlparse(location)
-            client = boto3.client("s3", endpoint_url=os.environ.get("AWS_ENDPOINT_URL"))
+            client = boto3.client(
+                "s3",
+                endpoint_url=self.s3.endpoint_url or os.environ.get("AWS_ENDPOINT_URL"),
+                region_name=self.s3.region,
+            )
             result = client.list_objects_v2(Bucket=uri.netloc, Prefix=uri.path[1:] + "/", MaxKeys=1)
             return bool(result["KeyCount"])
         path = Path(location)
@@ -77,12 +83,13 @@ class DeltaMigrator:
     def __init__(self, boundary: StorageBoundary):
         self.boundary = boundary
         self.planner = DeltaPlanner()
+        self.storage_options = boundary.s3.delta_options()
 
     def inspect(self, location: str) -> Snapshot:
         try:
             self.boundary.check(location)
             try:
-                return self.observe(DeltaTable(location))
+                return self.observe(DeltaTable(location, storage_options=self.storage_options))
             except TableNotFoundError:
                 if self.boundary.occupied(location):
                     return Snapshot(status="OCCUPIED", reason="location contains objects")
@@ -123,7 +130,8 @@ class DeltaMigrator:
     def has_commit(self, location: str, attempt: str) -> bool:
         self.boundary.check(location)
         return any(
-            event.get("coordinatorAttempt") == attempt for event in DeltaTable(location).history()
+            event.get("coordinatorAttempt") == attempt
+            for event in DeltaTable(location, storage_options=self.storage_options).history()
         )
 
     def apply(self, plan: Plan, op: Operation, attempt: str, table_id: str | None):
@@ -142,13 +150,14 @@ class DeltaMigrator:
                 plan.location,
                 schema,
                 mode="error",
+                storage_options=self.storage_options,
                 partition_by=op.args.partitionColumns,
                 configuration=op.args.properties,
                 description=op.args.description,
                 commit_properties=commit,
             )
             return
-        table = DeltaTable(plan.location)
+        table = DeltaTable(plan.location, storage_options=self.storage_options)
         state = self.observe(table)
         if not matches(plan, state, op.before, table_id):
             raise ValueError("operation precondition failed")
