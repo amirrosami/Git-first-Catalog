@@ -22,6 +22,9 @@ def main():
     server.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config.json")
     server.add_argument("--port", type=int, help="Override the port in config.json")
     preview = subs.add_parser("plan")
+    preview.add_argument(
+        "--spark-connect-url", help="Spark DDL endpoint available to the target environment"
+    )
     for option in ("repo", "branch", "sha", "env", "root", "resource"):
         preview.add_argument("--" + option, required=True)
     args = parser.parse_args()
@@ -45,7 +48,7 @@ def main():
         boundary = StorageBoundary(args.root)
         boundary.validate_catalog(catalog)
         manifest = catalog[args.resource]
-        adapter = DeltaMigrator(boundary)
+        adapter = DeltaMigrator(boundary, args.spark_connect_url)
         plan = adapter.plan(args.env, args.sha, manifest, None)
         print(
             json.dumps(

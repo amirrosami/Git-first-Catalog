@@ -15,11 +15,15 @@ from .activity import ActivityLog
 from .config import S3Config
 from .models import Manifest, Operation, Plan, PropertyPolicy, Snapshot
 from .planner import DeltaPlanner
+from .spark_ddl import SparkDeltaDDL
 
 log = ActivityLog(__name__)
 
 
 class Migrator(Protocol):
+    @property
+    def capability_version(self) -> str: ...
+    def can_execute(self, executor: str) -> bool: ...
     def inspect(self, location: str) -> Snapshot: ...
     def plan(self, env: str, sha: str, manifest: Manifest, baseline: dict | None) -> Plan: ...
     def apply(self, plan: Plan, op: Operation, attempt: str, table_id: str | None) -> None: ...
@@ -83,10 +87,18 @@ class StorageBoundary:
 
 
 class DeltaMigrator:
-    def __init__(self, boundary: StorageBoundary):
+    def __init__(self, boundary: StorageBoundary, spark_url: str | None = None):
         self.boundary = boundary
-        self.planner = DeltaPlanner()
+        self.spark = SparkDeltaDDL(spark_url) if spark_url else None
+        self.planner = DeltaPlanner(self.spark is not None)
         self.storage_options = boundary.s3.delta_options()
+
+    @property
+    def capability_version(self):
+        return self.planner.capability_version
+
+    def can_execute(self, executor: str) -> bool:
+        return executor == "DELTA_RS" or (executor == "SPARK_SQL" and self.spark is not None)
 
     def inspect(self, location: str) -> Snapshot:
         log.debug("delta.inspecting")
@@ -110,24 +122,54 @@ class DeltaMigrator:
         metadata, protocol = table.metadata(), table.protocol()
         features = sorted((protocol.reader_features or []) + (protocol.writer_features or []))
         props = metadata.configuration
+        special = {
+            k: v for k, v in props.items() if k.startswith("delta.") and k not in PropertyPolicy.owned
+        }
+        versions = [protocol.min_reader_version, protocol.min_writer_version]
+        columns = json.loads(table.schema().to_json())["fields"]
+        supported = versions == [1, 2] and not features
+        if props.get("delta.columnMapping.mode") == "name":
+            # Keep physical identities for drift and recovery, separate from user-declared columns.
+            identities = {}
+            for field in columns:
+                metadata_fields = field["metadata"]
+                identities[field["name"]] = [
+                    metadata_fields.pop("delta.columnMapping.id", None),
+                    metadata_fields.pop("delta.columnMapping.physicalName", None),
+                ]
+            ids = [identity[0] for identity in identities.values()]
+            physical = [identity[1] for identity in identities.values()]
+            max_id = props.get("delta.columnMapping.maxColumnId", "")
+            supported = (
+                (
+                    versions == [2, 5]
+                    and not features
+                    or versions == [2, 7]
+                    and "columnMapping" in features
+                    and set(features) <= {"columnMapping", "invariants", "appendOnly"}
+                )
+                and all(isinstance(f["type"], str) and not f["metadata"] for f in columns)
+                and max_id.isdigit()
+                and all(isinstance(i, int) and 0 < i <= int(max_id) for i in ids)
+                and all(isinstance(n, str) and n for n in physical)
+                and len(set(ids)) == len(set(physical)) == len(columns)
+                and set(special) <= {"delta.columnMapping.mode", "delta.columnMapping.maxColumnId"}
+                and props.get("delta.enableChangeDataFeed", "false") == "false"
+            )
+            special["identities"] = identities
         managed = {
-            "columns": json.loads(table.schema().to_json())["fields"],
+            "columns": columns,
             "partitionColumns": metadata.partition_columns,
             "description": metadata.description,
             "properties": {k: v for k, v in props.items() if k in PropertyPolicy.owned},
         }
-        versions = [protocol.min_reader_version, protocol.min_writer_version]
         return Snapshot(
-            status="EXISTS" if versions == [1, 2] and not features else "UNSUPPORTED",
+            status="EXISTS" if supported else "UNSUPPORTED",
             table_id=metadata.id,
             managed=managed,
             protocol=versions,
             features=features,
-            special={
-                k: v
-                for k, v in props.items()
-                if k.startswith("delta.") and k not in PropertyPolicy.owned
-            },
+            special=special,
         )
 
     def plan(self, env: str, sha: str, manifest: Manifest, baseline: dict | None) -> Plan:
@@ -137,6 +179,7 @@ class DeltaMigrator:
         self.boundary.check(location)
         return any(
             event.get("coordinatorAttempt") == attempt
+            or event.get("userMetadata") == "catalog-coordinator:" + attempt
             for event in DeltaTable(location, storage_options=self.storage_options).history()
         )
 
@@ -167,11 +210,18 @@ class DeltaMigrator:
         state = self.observe(table)
         if not matches(plan, state, op.before, table_id):
             raise ValueError("operation precondition failed")
+        if plan.executor == "SPARK_SQL":
+            if self.spark is None:
+                raise ValueError("Spark DDL executor is unavailable")
+            self.spark.apply(plan.location, op, attempt, state.table_id)
+            return
         if op.kind == "ADD_COLUMN":
             schema = Schema.from_json(json.dumps({"type": "struct", "fields": [op.args.model_dump()]}))
             table.alter.add_columns(schema.fields, commit_properties=commit)
-        else:
+        elif op.kind == "SET_TABLE_PROPERTY":
             table.alter.set_table_properties(op.args, commit_properties=commit)
+        else:
+            raise ValueError("operation requires Spark DDL")
 
 
 def matches(plan: Plan, state: Snapshot, expected: dict | None, table_id: str | None) -> bool:
@@ -181,5 +231,35 @@ def matches(plan: Plan, state: Snapshot, expected: dict | None, table_id: str | 
         state.status == "EXISTS"
         and state.managed == expected
         and (table_id is None or state.table_id == table_id)
-        and state.special == plan.actual.special
+        and (
+            plan.actual.status == "MISSING"
+            or (state.protocol == plan.actual.protocol and state.features == plan.actual.features)
+        )
+        and mapping_matches(plan, state)
     )
+
+
+def mapping_matches(plan: Plan, state: Snapshot) -> bool:
+    """Prove each surviving or renamed column still points to the same physical data."""
+    before = plan.actual.special
+    if "identities" not in before:
+        return state.special == before
+    after = state.special
+    if "identities" not in after:
+        return False
+    generated = {"identities", "delta.columnMapping.maxColumnId"}
+    if {k: v for k, v in before.items() if k not in generated} != {
+        k: v for k, v in after.items() if k not in generated
+    }:
+        return False
+    renames = {op.args.target: op.args.source for op in plan.operations if op.kind == "RENAME_COLUMN"}
+    old_max = int(before["delta.columnMapping.maxColumnId"])
+    added_ids = set()
+    for name, identity in after["identities"].items():
+        old = before["identities"].get(renames.get(name, name))
+        if old is None:
+            added_ids.add(identity[0])
+        elif old != identity:
+            return False
+    new_max = int(after["delta.columnMapping.maxColumnId"])
+    return new_max == old_max + len(added_ids) and all(old_max < i <= new_max for i in added_ids)

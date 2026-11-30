@@ -53,7 +53,11 @@ class ExecutionWorker:
             if row["status"] == "VERIFIED":
                 previous = self.ledger.baseline(conn, manifest.metadata.id)["state"]
             adapter = self.registry[(manifest.apiVersion, manifest.kind)]
-            if row["status"] != "STALE":
+            policy_changed = (
+                row["status"] == "BLOCKED"
+                and row["plan"].get("capability_version") != adapter.capability_version
+            )
+            if row["status"] != "STALE" and not policy_changed:
                 native = adapter.inspect(manifest.spec.location)
                 unchanged = native.model_dump() == previous
                 log.info(
@@ -157,6 +161,8 @@ class ExecutionWorker:
                     logging.WARNING if plan.reasons else logging.INFO,
                     "plan.generated",
                     operations=[op.kind for op in plan.operations],
+                    changes=[op.details() for op in plan.operations],
+                    executor=plan.executor,
                     risk=plan.risk,
                     native_status=plan.actual.status,
                     digest=plan.fingerprint,
@@ -225,6 +231,13 @@ class ExecutionWorker:
                 if not self._reconcile(job, index, plan, op, last["attempt"], migrator, table_id):
                     return
             else:
+                if not migrator.can_execute(plan.executor):
+                    self._stop(
+                        job,
+                        "RECOVERY_REQUIRED" if index or last else "BLOCKED",
+                        "configured executor unavailable",
+                    )
+                    return
                 native = migrator.inspect(plan.location)
                 if not matches(plan, native, op.before, table_id):
                     self._stop(
@@ -238,7 +251,7 @@ class ExecutionWorker:
                     step=index,
                     operation=op.kind,
                     attempt=attempt,
-                    column=op.args.name if op.kind == "ADD_COLUMN" else None,
+                    **op.details(),
                 )
                 try:
                     guard.execute(text("SELECT 1"))

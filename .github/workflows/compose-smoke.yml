@@ -6,7 +6,7 @@ permissions:
 jobs:
   compose:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Seed the runner's local MinIO image cache
@@ -42,6 +42,17 @@ jobs:
           for event in poll.started git.compared plan.generated operation.verified poll.finished; do
             jq -Rnec --arg name "$event" 'first(inputs | fromjson? | select(.event == $name)) // false' "$RUNNER_TEMP/coordinator.log"
           done
+      - name: Verify managed DDL and crash recovery using Spark and MinIO
+        run: |
+          docker compose run --rm --no-deps --entrypoint sh -v "$PWD/tests:/tmp/evolution-tests:ro" coordinator -ec '
+            python -m venv --system-site-packages /tmp/evolution-env
+            /tmp/evolution-env/bin/pip install --quiet pytest httpx
+            export TEST_DATABASE_URL="$(cat /run/config/database-url)"
+            export SPARK_CONNECT_TEST_URL=sc://spark:15002
+            export SPARK_TEST_TABLE_ROOT=s3://catalog-coordinator-test/ddl-ci
+            export S3_TEST_ENDPOINT=http://minio:9000
+            /tmp/evolution-env/bin/python -m pytest -q -p no:cacheprovider /tmp/evolution-tests/test_delta_evolution.py
+          '
       - name: Verify persistence after restart
         run: |
           docker compose down

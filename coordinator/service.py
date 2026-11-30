@@ -24,6 +24,7 @@ class Coordinator:
         writable: bool,
         interval: float = 5,
         approval_mode: str = "git",
+        spark_connect_url: str | None = None,
     ):
         self.catalog = catalog
         self.ledger = ledger
@@ -32,7 +33,7 @@ class Coordinator:
         self.interval = interval
         self.worker = ExecutionWorker(
             ledger,
-            {("platform.example.io/v1", "DeltaTable"): DeltaMigrator(boundary)},
+            {("platform.example.io/v1", "DeltaTable"): DeltaMigrator(boundary, spark_connect_url)},
             writable,
             approval_mode,
         )
@@ -54,6 +55,7 @@ class Coordinator:
             config.writes_enabled,
             config.poll_seconds,
             config.approval_mode,
+            config.spark_connect_url,
         )
 
     def poll(self):

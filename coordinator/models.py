@@ -58,8 +58,23 @@ class ManagedTable(Model):
 class TableSpec(ManagedTable):
     location: str
 
+    renameColumns: dict[str, str] = Field(default_factory=dict, exclude_if=lambda hints: not hints)
+
+    @model_validator(mode="after")
+    def validate_renames(self):
+        names = {c.name for c in self.columns}
+        folded = {name.casefold() for name in names}
+        targets = list(self.renameColumns.values())
+        if any(not old or old.casefold() in folded for old in self.renameColumns):
+            raise ValueError("rename sources must be distinct from desired column names")
+        if len({old.casefold() for old in self.renameColumns}) != len(self.renameColumns):
+            raise ValueError("duplicate rename source")
+        if not set(targets) <= names or len(set(targets)) != len(targets):
+            raise ValueError("each rename needs a distinct desired target")
+        return self
+
     def managed(self) -> dict:
-        return self.model_dump(exclude={"location"})
+        return self.model_dump(exclude={"location", "renameColumns"})
 
 
 class Manifest(Model):
@@ -83,6 +98,10 @@ class Step(Model):
     before: dict | None
     after: dict
 
+    def details(self) -> dict:
+        """Expose only the operation target and managed values in activity logs."""
+        return {}
+
 
 class CreateTable(Step):
     kind: Literal["CREATE_TABLE"] = "CREATE_TABLE"
@@ -93,13 +112,58 @@ class AddColumn(Step):
     kind: Literal["ADD_COLUMN"] = "ADD_COLUMN"
     args: Column
 
+    def details(self):
+        return {"column": self.args.name}
+
 
 class SetTableProperty(Step):
     kind: Literal["SET_TABLE_PROPERTY"] = "SET_TABLE_PROPERTY"
     args: dict[str, str] = Field(min_length=1, max_length=1)
 
+    def details(self):
+        key, value = next(iter(self.args.items()))
+        if not PropertyPolicy.supported(key, value):
+            return {}
+        return {"property": key, "previous": self.before["properties"].get(key), "desired": value}
 
-Operation = Annotated[CreateTable | AddColumn | SetTableProperty, Field(discriminator="kind")]
+
+class DropColumn(Step):
+    kind: Literal["DROP_COLUMN"] = "DROP_COLUMN"
+    args: str
+
+    def details(self):
+        return {"column": self.args}
+
+
+class Rename(Model):
+    source: str
+    target: str
+
+
+class RenameColumn(Step):
+    kind: Literal["RENAME_COLUMN"] = "RENAME_COLUMN"
+    args: Rename
+
+    def details(self):
+        return {"source": self.args.source, "target": self.args.target}
+
+
+class UnsetTableProperty(Step):
+    kind: Literal["UNSET_TABLE_PROPERTY"] = "UNSET_TABLE_PROPERTY"
+    args: str
+
+    def details(self):
+        return {
+            "property": self.args,
+            "previous": self.before["properties"][self.args],
+            "desired": None,
+        }
+
+
+Operation = Annotated[
+    CreateTable | AddColumn | DropColumn | RenameColumn | SetTableProperty | UnsetTableProperty,
+    Field(discriminator="kind"),
+]
 
 
 class Plan(Model):
@@ -114,7 +178,7 @@ class Plan(Model):
     actual: Snapshot
     operations: list[Operation]
     reasons: list[str]
-    executor: Literal["DELTA_RS"] = "DELTA_RS"
+    executor: Literal["DELTA_RS", "SPARK_SQL"] = "DELTA_RS"
     policy_version: str = "staging-single-writer-v1"
     capability_version: str = "deltalake-1.5.1-basic-protocol-v1"
 

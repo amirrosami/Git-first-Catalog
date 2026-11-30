@@ -3,6 +3,7 @@
   "git_remote": "https://github.com/amirrosami/catalogs.git",
   "git_branch": "main",
   "git_cache": "/tmp/catalog-cache.git",
+  "spark_connect_url": "sc://spark:15002",
   "table_root": "s3://catalog-coordinator-test/staging",
   "log_level": "INFO",
   "poll_seconds": 1,

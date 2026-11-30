@@ -51,10 +51,52 @@ services:
     volumes:
       - ./deploy/local:/opt/catalog-local:ro
 
+  spark:
+    build:
+      context: ./deploy/local
+      dockerfile: Spark.Dockerfile
+    working_dir: /tmp
+    entrypoint: ["/opt/spark/bin/spark-submit"]
+    command:
+      - --master
+      - local[2]
+      - --class
+      - org.apache.spark.sql.connect.service.SparkConnectServer
+      - --conf
+      - spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      - --conf
+      - spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      - --conf
+      - spark.hadoop.fs.s3a.endpoint=http://minio:9000
+      - --conf
+      - spark.hadoop.fs.s3a.endpoint.region=us-east-1
+      - --conf
+      - spark.hadoop.fs.s3a.path.style.access=true
+      - --conf
+      - spark.hadoop.fs.s3a.connection.ssl.enabled=false
+      - --conf
+      - spark.sql.shuffle.partitions=2
+      - --conf
+      - spark.databricks.delta.snapshotPartitions=2
+      - --conf
+      - spark.ui.enabled=false
+      - spark-internal
+    environment:
+      AWS_ACCESS_KEY_ID: local-minio
+      AWS_SECRET_ACCESS_KEY: local-minio-password
+      AWS_REGION: us-east-1
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/15002"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
   coordinator:
     <<: *app
     command: ["--config", "/opt/catalog-local/config.json"]
     depends_on:
+      spark:
+        condition: service_healthy
       postgres:
         condition: service_healthy
       local-init:

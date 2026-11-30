@@ -43,6 +43,7 @@ class CoordinatorConfig(BaseModel):
     port: int = Field(default=8080, ge=1, le=65535)
     database_url_file: Path
     reviewer_tokens_file: Path
+    spark_connect_url: str | None = Field(default=None, pattern=r"^sc://[^/\s]+")
     s3: S3Config = Field(default_factory=S3Config)
 
     @classmethod

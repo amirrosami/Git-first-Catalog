@@ -13,7 +13,7 @@ docker compose up --build -d --wait
 docker compose exec -T coordinator python /opt/catalog-local/smoke.py
 ```
 
-The first command starts PostgreSQL 16, MinIO, and the coordinator. The initializer creates the bucket. The coordinator reads [deploy/local/config.json](deploy/local/config.json), polls GitHub `main` every second, and applies supported migrations automatically.
+The first command starts PostgreSQL 16, MinIO, Spark Connect, and the coordinator. The first build downloads the Spark image and its Delta and S3A dependencies. The initializer creates the bucket. The coordinator reads [deploy/local/config.json](deploy/local/config.json), polls GitHub `main` every second, and applies supported migrations automatically.
 
 The second command is a read-only check. It waits for the verified native schema in MinIO to match the demo columns on GitHub and prints the verified SHA, Delta version and columns. A fresh environment creates the current schema at version 0. An existing two-column table gains `ingest_source` in a new Delta metadata commit. Find its transaction log under `catalog-coordinator-test/staging/sms_sourcing_demo/_delta_log/` in MinIO.
 
@@ -67,6 +67,7 @@ Edit [deploy/config.json](deploy/config.json) in this repository to configure th
 | `log_level` | Application verbosity: `DEBUG`, `INFO` (default), `WARNING`, or `ERROR`. `DEBUG` includes catalog cache hits and Delta inspection calls. |
 | `writes_enabled` | Both provided profiles set this to `true`. Set it to `false` for planning and inspection only. Omission defaults to `false`. |
 | `database_url_file`, `reviewer_tokens_file` | Paths to the PostgreSQL connection URL and reviewer-token JSON. Relative file paths resolve from the configuration file's directory. |
+| `spark_connect_url` | Spark SQL DDL endpoint. Local Compose supplies `sc://spark:15002`. Staging defaults to `null`. Configure a Delta-enabled Spark endpoint with access to the same physical tables to enable the additional operations. |
 | `s3` | Optional storage properties. Set `endpoint_url` and `region` for your Ceph endpoint, and `conditional_put` for the tested commit configuration. `allow_http` can enable an isolated HTTP test endpoint. An empty object uses the SDK defaults. |
 
 **Kubernetes.** Build and publish the image, set its reference in [deploy/staging.yaml](deploy/staging.yaml), and provide the existing Secret `catalog-coordinator-staging`. Its `DATABASE_URL` key contains a SQLAlchemy URL using the `postgresql+psycopg` driver. Its `REVIEWER_TOKENS` key contains a JSON object mapping each reviewer name to a unique token of at least 24 characters. The pod mounts both as read-only files. For storage access, use the runtime identity or the Secret's optional `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` keys.
@@ -116,7 +117,27 @@ Each write uses a durable attempt ID as Delta commit metadata. After a crash, th
 
 Each regular YAML file under `catalogs/delta/` declares one `platform.example.io/v1` `DeltaTable`. Use a stable `metadata.id`, logical catalog/namespace/name, `spec.location`, and an ordered column list. Optional `metadata.dependsOn` contains resource IDs from the same revision. The loader validates duplicates, overlapping locations, missing dependencies, and cycles. Subsequent polling follows first-parent branch history. A history rewrite stops intake and requires operator investigation.
 
-The pilot creates an empty table, appends nullable top-level primitive or decimal columns, and sets vetted Delta properties. It targets basic Delta reader/writer protocol 1/2. The allowed retention expression is `interval N days` with N from 30 to 99999. The pilot recognizes disabled Change Data Feed. Enabling CDF, changing existing types or nullability, dropping columns, moving tables, removing managed properties, and changing partitions produce blocked plans. Existing nested schemas can be inspected and compared. A requested feature outside the writable set blocks the complete plan. Unmanaged native properties are preserved.
+Basic protocol 1/2 tables support creation, nullable column additions and vetted property updates. Spark Connect executes property removal and metadata-only schema changes. The local reference environment uses Spark 4.0.1 with Delta Spark 4.0.0. Unmapped tables keep their existing protocol.
+
+| Git declaration | Plan and execution |
+|---|---|
+| Change `spec.properties.delta.logRetentionDuration` | `SET_TABLE_PROPERTY`. Accepted values are `interval N days` with N from 30 through 99999. |
+| Remove a previously declared managed property | `UNSET_TABLE_PROPERTY` through Spark. The coordinator checks the verified manifest for ownership and preserves unrelated properties. |
+| Remove a previously managed top-level column | `DROP_COLUMN` on an existing name-mapped table. Existing data files retain their original contents. The coordinator never issues a file purge. |
+| Rename a previously managed column | Change its name in `spec.columns` and declare the source and target under `spec.renameColumns`. Spark preserves its physical column identity. Retaining the hint on later commits is idempotent. |
+
+For example, to rename `source` to `ingest_source`, update its entry in the complete column list and add the following inside `spec`:
+
+```yaml
+renameColumns:
+  source: ingest_source
+```
+
+Onboard a name-mapped table by committing its current logical schema first. The coordinator uses the verified baseline to identify which columns and properties Git owns. A table with `delta.columnMapping.mode=name` is eligible for flat schemas on protocol 2/5, or 2/7 with only supported mapping, append-only and invariant protocol features. Additional feature settings and Change Data Feed enablement remain blocked. Provision column mapping with your platform’s Spark clients when the table is created. This release does not automatically upgrade an existing table or rewrite its data.
+
+A simultaneous removal and addition with unclear rename intent, partition changes, existing type or nullability changes, and an unavailable executor block the whole plan. Operator logs show the affected column names, and the previous and desired values of managed properties. Spark writes the attempt ID into the Delta commit so recovery can independently verify the native result before resuming. The existing single-writer scope applies to both executors.
+
+For a Python installation that uses Spark Connect, install `pip install -e '.[spark]'`. The coordinator image includes the client. For the integration test, set `SPARK_CONNECT_TEST_URL` to an isolated Delta-enabled endpoint. With shared local storage the Spark process and test runner must see the same path. For MinIO, set `SPARK_TEST_TABLE_ROOT`, `S3_TEST_ENDPOINT`, and the normal test credentials. Run `python -m pytest tests/test_delta_evolution.py`. The test creates a uniquely named table within the test prefix.
 
 Manifest changes can reach PostgreSQL, Git, and Delta at different times. The ledger keeps the observed Git head, enqueued head, and per-resource verified SHA separately. Each poll checks settled resources for changes in native metadata, including when the Git SHA stays the same. A blocked comparison is retried when its observed state or declaration changes. An invalid revision is recorded. The next valid revision compares against the last valid snapshot. `GET /metrics` exposes work counts and polling, queue, and verification age. Readiness and liveness are available at `/health/ready` and `/health/live`.
 

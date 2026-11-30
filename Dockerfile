@@ -5,7 +5,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY coordinator ./coordinator
 COPY migrations ./migrations
-RUN pip install --no-cache-dir . && useradd --create-home --uid 10001 coordinator
+RUN pip install --no-cache-dir ".[spark]" && useradd --create-home --uid 10001 coordinator
 USER 10001
 EXPOSE 8080
 ENTRYPOINT ["catalog-coordinator", "serve"]
