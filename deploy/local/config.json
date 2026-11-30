@@ -1,0 +1,18 @@
+{
+  "environment": "local",
+  "git_remote": "/home/coordinator/catalogs",
+  "git_branch": "main",
+  "git_cache": "/tmp/catalog-cache.git",
+  "table_root": "s3://catalog-coordinator-test/staging",
+  "poll_seconds": 1,
+  "writes_enabled": true,
+  "port": 8080,
+  "database_url_file": "/run/config/database-url",
+  "reviewer_tokens_file": "/run/config/reviewers.json",
+  "s3": {
+    "endpoint_url": "http://minio:9000",
+    "region": "us-east-1",
+    "allow_http": true,
+    "conditional_put": "etag"
+  }
+}

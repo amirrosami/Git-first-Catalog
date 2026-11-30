@@ -1,0 +1,23 @@
+# Exercise the developer's Compose commands on a Docker-enabled runner.
+name: Local Compose smoke test
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the local stack
+        run: docker compose up --build -d --wait --wait-timeout 180
+      - name: Verify the approved Delta migration
+        run: docker compose exec -T coordinator python /opt/catalog-local/smoke.py
+      - name: Verify persistence after restart
+        run: |
+          docker compose down
+          docker compose up -d --wait --wait-timeout 180
+          docker compose exec -T coordinator python /opt/catalog-local/smoke.py
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: docker compose logs --tail=100

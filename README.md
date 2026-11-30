@@ -4,6 +4,29 @@ Edit a complete Delta table definition in Git, review the plan generated against
 
 The application and its desired state live in separate repositories. The SMS demo on the catalog repository’s main branch creates a two-column table. Its example change adds one nullable string field. [Desired-state repository](https://github.com/amirrosami/catalogs) · [Sample catalog change](https://github.com/amirrosami/catalogs/pull/1)
 
+## Run and test locally with Docker Compose
+
+From the repository root, use Docker Desktop or Docker Engine with Compose v2.23.1+ (Linux containers, AMD64 or ARM64). The first run downloads the images, the verified MinIO binary, and a local copy of the [test catalog](https://github.com/amirrosami/catalogs). Subsequent starts reuse the local catalog and data volumes.
+
+```bash
+docker compose up --build -d --wait
+docker compose exec -T coordinator python /opt/catalog-local/smoke.py
+```
+
+The first command starts PostgreSQL 16, MinIO, and the coordinator. A one-time initializer creates the bucket and clones the catalog into a named volume. The coordinator reads [deploy/local/config.json](deploy/local/config.json) and polls the local Git branch. Writes are enabled for this local profile and each migration still requires a plan review.
+
+The second command approves only a pending `CREATE_TABLE` for the local `sms.sourcing.demo` resource. It checks the approval against the generated plan digest, waits for the ledger to report `VERIFIED`, and reads the native Delta table from MinIO to check its ID and schema. A fresh volume prints `VERIFIED sms.sourcing.demo at Git …, Delta version 0`. Running it again verifies the existing table.
+
+| Service | Local access |
+|---|---|
+| Coordinator | [API docs](http://localhost:8080/docs) and [readiness](http://localhost:8080/health/ready). The demo bearer token is `local-demo-reviewer-token-for-compose`. |
+| MinIO | [Console](http://localhost:9001), S3 endpoint `http://localhost:9000`. Demo login is `local-minio` / `local-minio-password`. |
+| PostgreSQL | `docker compose exec postgres psql -U coordinator -d catalog`. The database is on the private Compose network. |
+
+The published ports bind to loopback. The credentials in [compose.yaml](compose.yaml) are for this local demo. To change which plans you generate, edit and commit desired-state files in the local clone at `/home/coordinator/catalogs` through `docker compose run --rm --no-deps --entrypoint sh local-init`. The coordinator picks up commits on `main`. Its mount of the clone is read-only.
+
+Stop with `docker compose down`. PostgreSQL, MinIO, and the catalog clone survive. Run the two commands above to start and verify them again. `docker compose down -v` deletes those three local volumes for a fresh run.
+
 ## Run a read-only preview
 
 Use Python 3.12, Git, and credentials with read/list access to the target storage. For the published SMS fixture, configure the intended S3-compatible endpoint and make the isolated test bucket available. A missing bucket or inaccessible prefix produces a blocked result.
