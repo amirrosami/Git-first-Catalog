@@ -1,0 +1,63 @@
+# Exercise the developer's Compose commands on a Docker-enabled runner.
+name: Local Compose smoke test
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Seed the runner's local MinIO image cache
+        run: docker build -f deploy/local/MinIO.Dockerfile -t quay.io/minio/minio:latest deploy/local
+      - name: Create and verify the two-column table using the former Compose source
+        run: |
+          jq '.git_remote = "/home/coordinator/catalogs"' deploy/local/config.json > "$RUNNER_TEMP/legacy.json"
+          cat > "$RUNNER_TEMP/legacy.yaml" <<'YAML'
+          services:
+            coordinator:
+              volumes:
+                - legacy-home:/home/coordinator
+                - ${RUNNER_TEMP}/legacy.json:/opt/catalog-local/config.json:ro
+          volumes:
+            legacy-home:
+          YAML
+          legacy_stack=(docker compose -f compose.yaml -f "$RUNNER_TEMP/legacy.yaml")
+          "${legacy_stack[@]}" run --rm --build --no-deps --entrypoint sh coordinator -ec '
+            git clone --bare https://github.com/amirrosami/catalogs.git /home/coordinator/catalogs
+            git -C /home/coordinator/catalogs update-ref refs/heads/main 58443a00dc8b7f65b25eca017ff57ed40d0b3777
+            git ls-remote /home/coordinator/catalogs refs/heads/main
+          '
+          "${legacy_stack[@]}" up -d --wait --wait-timeout 180
+          docker compose exec -T coordinator python /opt/catalog-local/smoke.py | tee "$RUNNER_TEMP/before"
+          grep -F 'Delta version 0,' "$RUNNER_TEMP/before"
+      - name: Upgrade the running stack to poll GitHub with its existing volumes
+        run: docker compose up -d --wait --wait-timeout 180
+      - name: Verify automatic reconciliation against GitHub main
+        run: docker compose exec -T coordinator python /opt/catalog-local/smoke.py
+      - name: Check the application logs from the running container
+        run: |
+          docker compose logs --no-color --no-log-prefix coordinator > "$RUNNER_TEMP/coordinator.log"
+          for event in poll.started git.compared plan.generated operation.verified poll.finished; do
+            jq -Rnec --arg name "$event" 'first(inputs | fromjson? | select(.event == $name)) // false' "$RUNNER_TEMP/coordinator.log"
+          done
+      - name: Verify managed DDL and crash recovery using Spark and MinIO
+        run: |
+          docker compose run --rm --no-deps --entrypoint sh -v "$PWD/tests:/tmp/evolution-tests:ro" coordinator -ec '
+            python -m venv --system-site-packages /tmp/evolution-env
+            /tmp/evolution-env/bin/pip install --quiet pytest httpx
+            export TEST_DATABASE_URL="$(cat /run/config/database-url)"
+            export SPARK_CONNECT_TEST_URL=sc://spark:15002
+            export SPARK_TEST_TABLE_ROOT=s3://catalog-coordinator-test/ddl-ci
+            export S3_TEST_ENDPOINT=http://minio:9000
+            /tmp/evolution-env/bin/python -m pytest -q -p no:cacheprovider /tmp/evolution-tests/test_delta_evolution.py
+          '
+      - name: Verify persistence after restart
+        run: |
+          docker compose down
+          docker compose up -d --wait --wait-timeout 180
+          docker compose exec -T coordinator python /opt/catalog-local/smoke.py
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: docker compose logs --tail=100

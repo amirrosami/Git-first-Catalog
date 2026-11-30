@@ -1,0 +1,124 @@
+# Local-only stack. The ledger and Delta data survive restarts.
+name: git-catalog-local
+
+x-app: &app
+  image: git-catalog-coordinator:local
+  build: .
+  environment:
+    AWS_ACCESS_KEY_ID: local-minio
+    AWS_SECRET_ACCESS_KEY: local-minio-password
+    AWS_EC2_METADATA_DISABLED: "true"
+  configs:
+    - source: database_url
+      target: /run/config/database-url
+    - source: reviewers
+      target: /run/config/reviewers.json
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: catalog
+      POSTGRES_USER: coordinator
+      POSTGRES_PASSWORD: local-postgres-password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "coordinator", "-d", "catalog"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    image: ${MINIO_IMAGE:-quay.io/minio/minio:latest}
+    pull_policy: never
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: local-minio
+      MINIO_ROOT_PASSWORD: local-minio-password
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+
+  local-init:
+    <<: *app
+    entrypoint: ["python", "/opt/catalog-local/initialize.py"]
+    depends_on:
+      minio:
+        condition: service_started
+    volumes:
+      - ./deploy/local:/opt/catalog-local:ro
+
+  spark:
+    build:
+      context: ./deploy/local
+      dockerfile: Spark.Dockerfile
+    working_dir: /tmp
+    entrypoint: ["/opt/spark/bin/spark-submit"]
+    command:
+      - --master
+      - local[2]
+      - --class
+      - org.apache.spark.sql.connect.service.SparkConnectServer
+      - --conf
+      - spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      - --conf
+      - spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      - --conf
+      - spark.hadoop.fs.s3a.endpoint=http://minio:9000
+      - --conf
+      - spark.hadoop.fs.s3a.endpoint.region=us-east-1
+      - --conf
+      - spark.hadoop.fs.s3a.path.style.access=true
+      - --conf
+      - spark.hadoop.fs.s3a.connection.ssl.enabled=false
+      - --conf
+      - spark.sql.shuffle.partitions=2
+      - --conf
+      - spark.databricks.delta.snapshotPartitions=2
+      - --conf
+      - spark.ui.enabled=false
+      - spark-internal
+    environment:
+      AWS_ACCESS_KEY_ID: local-minio
+      AWS_SECRET_ACCESS_KEY: local-minio-password
+      AWS_REGION: us-east-1
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/15002"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  coordinator:
+    <<: *app
+    command: ["--config", "/opt/catalog-local/config.json"]
+    depends_on:
+      spark:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      local-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./deploy/local:/opt/catalog-local:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8080/health/ready', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+# Disposable demo credentials. The Kubernetes deployment uses its own Secret.
+configs:
+  database_url:
+    content: postgresql+psycopg://coordinator:local-postgres-password@postgres:5432/catalog
+  reviewers:
+    content: '{"local":"local-demo-reviewer-token-for-compose"}'
+
+volumes:
+  postgres-data:
+  minio-data:

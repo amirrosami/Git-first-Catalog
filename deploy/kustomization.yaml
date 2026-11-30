@@ -1,0 +1,9 @@
+# Build the mounted ConfigMap from the reviewed JSON file and roll pods on changes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - staging.yaml
+configMapGenerator:
+  - name: catalog-coordinator-config
+    files:
+      - config.json
