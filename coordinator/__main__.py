@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 import uvicorn
 
+from .activity import configure_logging
 from .api import build_api
 from .catalog import GitCatalog
 from .config import DEFAULT_CONFIG, CoordinatorConfig
@@ -27,6 +28,7 @@ def main():
     if args.command == "serve":
         try:
             config = CoordinatorConfig.load(args.config)
+            configure_logging(config.log_level)
             service = Coordinator.from_config(config)
         except ValueError as exc:
             parser.error(str(exc))

@@ -1,5 +1,6 @@
 """Persist releases atomically and give each staging resource one execution history."""
 
+import logging
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -8,8 +9,11 @@ from alembic.config import Config
 from sqlalchemy import create_engine, insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from .activity import ActivityLog
 from .models import Manifest
 from .schema import bindings, events, jobs, releases, reviews, utcnow, watch
+
+log = ActivityLog(__name__)
 
 
 class Conflict(ValueError):
@@ -95,11 +99,25 @@ class Ledger:
                 .values(env=self.env, sha=sha, snapshot=snapshot, issue=issue)
                 .returning(releases.c.id)
             )
-            if not issue:
-                self._enqueue_resources(conn, rid, previous, snapshot)
+            work = [] if issue else self._enqueue_resources(conn, rid, previous, snapshot)
             conn.execute(watch.update().where(watch.c.env == self.env).values(enqueued=sha))
 
+        log.info("release.stored", sha=sha, release=rid, jobs=len(work), valid=issue is None)
+        for job, resource, reason, superseded in work:
+            log.log(
+                logging.WARNING if reason else logging.INFO,
+                "job.created",
+                sha=sha,
+                release=rid,
+                job=job,
+                resource=resource,
+                status="BLOCKED" if reason else "QUEUED",
+                reason=reason,
+                superseded=superseded,
+            )
+
     def _enqueue_resources(self, conn, rid: int, previous: dict, snapshot: dict):
+        work = []
         changed = {
             key for key in previous.keys() | snapshot.keys() if previous.get(key) != snapshot.get(key)
         }
@@ -132,7 +150,7 @@ class Ledger:
                 .returning(jobs.c.id)
             )
             started = select(events.c.job).distinct()
-            conn.execute(
+            superseded = conn.execute(
                 update(jobs)
                 .where(
                     *prior,
@@ -143,6 +161,9 @@ class Ledger:
                 )
                 .values(status="SUPERSEDED", superseded_by=job)
             )
+
+            work.append((job, key, reason, superseded.rowcount))
+        return work
 
     def baseline(self, conn, resource: str):
         return one(
@@ -163,6 +184,13 @@ class Ledger:
             jobs.update()
             .where(jobs.c.env == self.env, jobs.c.id == job)
             .values(status=status, reason=reason, **values)
+        )
+
+        log.log(
+            logging.WARNING if status in {"BLOCKED", "STALE", "RECOVERY_REQUIRED"} else logging.INFO,
+            "job.set_status",
+            job=job,
+            status=status,
         )
 
     def dependencies_ready(self, conn, row: dict) -> bool:
@@ -214,6 +242,13 @@ class Ledger:
         }
         stmt = pg_insert(bindings).values(**values)
         conn.execute(stmt.on_conflict_do_update(index_elements=["env", "resource"], set_=values))
+        log.info(
+            "delta.verified",
+            job=row["id"],
+            resource=row["resource"],
+            sha=row["sha"],
+            table_id=native.table_id,
+        )
         self.state(conn, row["id"], "VERIFIED")
 
     def replan(self, job: int, sha: str, fingerprint: str, actor: str):

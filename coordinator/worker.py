@@ -1,13 +1,17 @@
 """Claim approved work, verify each Delta commit, and reconcile interrupted attempts."""
 
+import logging
 from uuid import uuid4
 
 from sqlalchemy import select, text
 
+from .activity import ActivityLog, activity_context
 from .delta import Migrator, matches
 from .ledger import Conflict, Ledger, one
 from .models import Manifest, Plan
 from .schema import events, jobs, releases, reviews
+
+log = ActivityLog(__name__)
 
 
 class ExecutionWorker:
@@ -38,16 +42,30 @@ class ExecutionWorker:
                 .with_for_update(),
             )
             if not row or row["status"] not in {"VERIFIED", "BLOCKED", "STALE"} or not row["plan"]:
+                log.debug(
+                    "storage.check_deferred",
+                    sha=head,
+                    resource=manifest.metadata.id,
+                    status=row["status"] if row else None,
+                )
                 return
             previous = row["plan"]["actual"]
             if row["status"] == "VERIFIED":
                 previous = self.ledger.baseline(conn, manifest.metadata.id)["state"]
             adapter = self.registry[(manifest.apiVersion, manifest.kind)]
-            if (
-                row["status"] != "STALE"
-                and adapter.inspect(manifest.spec.location).model_dump() == previous
-            ):
-                return
+            if row["status"] != "STALE":
+                native = adapter.inspect(manifest.spec.location)
+                unchanged = native.model_dump() == previous
+                log.info(
+                    "storage.checked",
+                    sha=head,
+                    resource=manifest.metadata.id,
+                    job=row["id"],
+                    native_status=native.status,
+                    changed=not unchanged,
+                )
+                if unchanged:
+                    return
             release = conn.scalar(
                 select(releases.c.id).where(releases.c.env == self.ledger.env, releases.c.sha == head)
             )
@@ -65,6 +83,14 @@ class ExecutionWorker:
             if row["status"] in {"BLOCKED", "STALE"}:
                 self.ledger.state(conn, row["id"], "SUPERSEDED", superseded_by=replacement)
 
+        log.info(
+            "job.requeued",
+            sha=head,
+            resource=manifest.metadata.id,
+            job=replacement,
+            previous_job=row["id"],
+        )
+
     def record_git_decision(self, conn, job, plan):
         conn.execute(
             reviews.insert().values(
@@ -72,18 +98,28 @@ class ExecutionWorker:
             )
         )
 
+        log.info("plan.git_approval", digest=plan.fingerprint)
+
     def tick(self):
         with self.ledger.lock("worker") as guard:
             if guard is None:
+                log.info("worker.skipped", env=self.ledger.env, reason="lock_busy")
                 return
             with self.ledger.engine.connect() as conn:
-                pending = conn.scalars(
-                    select(jobs.c.id)
+                pending = conn.execute(
+                    select(jobs.c.id, jobs.c.resource, releases.c.sha)
+                    .join(releases)
                     .where(jobs.c.env == self.ledger.env, jobs.c.status.in_(self.active))
                     .order_by(jobs.c.id)
                 ).all()
-            for job in pending:
-                self._process(guard, job)
+            log.info("worker.scanned", env=self.ledger.env, pending=len(pending))
+            for job, resource, sha in pending:
+                with activity_context(env=self.ledger.env, job=job, resource=resource, sha=sha):
+                    try:
+                        self._process(guard, job)
+                    except Exception as exc:
+                        log.error("job.failed", error=type(exc).__name__)
+                        raise
 
     def _process(self, guard, job: int):
         with self.ledger.engine.begin() as conn:
@@ -101,16 +137,31 @@ class ExecutionWorker:
                 .limit(1)
             )
             if earlier or not self.ledger.dependencies_ready(conn, row):
+                log.info(
+                    "job.waiting",
+                    reason="earlier_work" if earlier else "dependencies",
+                    earlier_job=earlier,
+                )
                 return
             manifest = Manifest.model_validate(row["manifest"])
             migrator = self.registry[(manifest.apiVersion, manifest.kind)]
             if row["status"] == "QUEUED":
+                log.info("plan.started")
                 baseline = self.ledger.baseline(conn, row["resource"])
                 plan = migrator.plan(self.ledger.env, row["sha"], manifest, baseline)
                 if self.ledger.binding_conflict(conn, row):
                     plan.reasons.append("PHYSICAL_OWNERSHIP_CONFLICT")
                     plan.risk = "REVIEW_BLOCKER"
                 status = "BLOCKED" if plan.reasons else "WAITING_APPROVAL"
+                log.log(
+                    logging.WARNING if plan.reasons else logging.INFO,
+                    "plan.generated",
+                    operations=[op.kind for op in plan.operations],
+                    risk=plan.risk,
+                    native_status=plan.actual.status,
+                    digest=plan.fingerprint,
+                    reasons=[reason.partition(":")[0] for reason in plan.reasons],
+                )
                 if self.git_approval and plan.operations and not plan.reasons:
                     self.record_git_decision(conn, job, plan)
                     status = "READY"
@@ -130,6 +181,7 @@ class ExecutionWorker:
                         self.ledger.state(conn, job, "STALE", "state changed during verification")
                 return
             if not self.writable:
+                log.info("job.waiting", reason="writes_disabled")
                 return
             plan = Plan.model_validate(row["plan"])
             if plan.fingerprint != row["digest"]:
@@ -150,6 +202,8 @@ class ExecutionWorker:
         with self.ledger.engine.begin() as conn:
             self.ledger.state(conn, job, status, reason)
 
+        log.warning("job.stopped", job=job, status=status, reason=reason)
+
     def _execute(self, guard, row, plan, migrator):
         job = row["id"]
         table_id = plan.actual.table_id
@@ -163,9 +217,11 @@ class ExecutionWorker:
                     .limit(1),
                 )
             if last and last["state"] == "VERIFIED":
+                log.info("operation.already_verified", step=index, operation=op.kind)
                 table_id = last["detail"]
                 continue
             if last and last["state"] in {"STARTED", "UNKNOWN"}:
+                log.info("operation.resuming", step=index, operation=op.kind, attempt=last["attempt"])
                 if not self._reconcile(job, index, plan, op, last["attempt"], migrator, table_id):
                     return
             else:
@@ -177,10 +233,24 @@ class ExecutionWorker:
                     return
                 attempt = str(uuid4())
                 self._event(job, index, attempt, "STARTED")
+                log.info(
+                    "operation.started",
+                    step=index,
+                    operation=op.kind,
+                    attempt=attempt,
+                    column=op.args.name if op.kind == "ADD_COLUMN" else None,
+                )
                 try:
                     guard.execute(text("SELECT 1"))
                     migrator.apply(plan, op, attempt, table_id)
                 except Exception as exc:  # noqa: BLE001 - native outcomes require reconciliation
+                    log.warning(
+                        "operation.unknown",
+                        step=index,
+                        operation=op.kind,
+                        attempt=attempt,
+                        error=type(exc).__name__,
+                    )
                     self._event(job, index, attempt, "UNKNOWN", type(exc).__name__)
                 if not self._reconcile(job, index, plan, op, attempt, migrator, table_id):
                     return
@@ -206,6 +276,7 @@ class ExecutionWorker:
             )
 
     def _reconcile(self, job, index, plan, op, attempt, migrator, table_id) -> bool:
+        log.info("operation.verifying", step=index, operation=op.kind, attempt=attempt)
         native = migrator.inspect(plan.location)
         proven = matches(plan, native, op.after, table_id)
         try:
@@ -215,6 +286,13 @@ class ExecutionWorker:
             return False
         if committed:
             self._event(job, index, attempt, "VERIFIED", native.table_id)
+            log.info(
+                "operation.verified",
+                step=index,
+                operation=op.kind,
+                attempt=attempt,
+                table_id=native.table_id,
+            )
             return True
         self._stop(job, "RECOVERY_REQUIRED", "effect uncertain; inspect native evidence before retry")
         return False

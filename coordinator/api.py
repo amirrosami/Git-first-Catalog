@@ -9,9 +9,12 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text
 
+from .activity import ActivityLog, activity_context
 from .ledger import Conflict, one
 from .schema import bindings, events, jobs, releases, reviews, watch
 from .service import Coordinator
+
+log = ActivityLog(__name__)
 
 
 class Decision(BaseModel):
@@ -55,15 +58,20 @@ def build_api(service: Coordinator, background: bool = True) -> FastAPI:
     reviewer = Depends(actor)
 
     def decision_action(body, method, job, *args):
-        if body.env != ledger.env:
-            raise HTTPException(409, "target environment mismatch")
-        try:
-            method(job, body.sha, body.digest, *args)
-        except Conflict as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(404, "unknown job") from exc
-        return {"accepted": True, "job": job}
+        with activity_context(env=ledger.env, job=job, action=method.__name__):
+            if body.env != ledger.env:
+                log.warning("operator.denied", reason="environment_mismatch")
+                raise HTTPException(409, "target environment mismatch")
+            try:
+                method(job, body.sha, body.digest, *args)
+            except Conflict as exc:
+                log.warning("operator.denied", reason="conflict")
+                raise HTTPException(409, str(exc)) from exc
+            except KeyError as exc:
+                log.warning("operator.denied", reason="unknown_job")
+                raise HTTPException(404, "unknown job") from exc
+            log.info("operator.accepted", sha=body.sha)
+            return {"accepted": True, "job": job}
 
     @app.get("/health/live")
     def live():

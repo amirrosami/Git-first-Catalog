@@ -6,7 +6,10 @@ from pathlib import Path
 
 import yaml
 
+from .activity import ActivityLog
 from .models import Manifest
+
+log = ActivityLog(__name__)
 
 
 class CatalogError(ValueError):
@@ -44,10 +47,12 @@ class GitCatalog:
             timeout=90,
         )
         if result.returncode:
+            log.error("git.command_failed", command=args[0], exit_code=result.returncode)
             raise RuntimeError("git " + args[0] + " failed")
         return result.stdout.decode("utf-8")
 
     def fetch(self) -> str:
+        log.info("git.fetching", branch=self.branch)
         self.run(
             "fetch",
             "--quiet",
@@ -56,7 +61,9 @@ class GitCatalog:
             self.remote,
             "+refs/heads/" + self.branch + ":refs/coordinator/approved",
         )
-        return self.run("rev-parse", "refs/coordinator/approved").strip()
+        head = self.run("rev-parse", "refs/coordinator/approved").strip()
+        log.info("git.fetched", branch=self.branch, sha=head)
+        return head
 
     def revisions(self, base: str | None, head: str) -> list[str]:
         if not base:
@@ -65,6 +72,7 @@ class GitCatalog:
             return []
         history = self.run("rev-list", "--first-parent", head, "^" + base).splitlines()
         if not history or base not in self.run("show", "-s", "--format=%P", history[-1]).split()[:1]:
+            log.error("git.history_diverged", previous_sha=base, sha=head)
             raise CatalogError("approved branch history diverged; operator resynchronization required")
         return list(reversed(history))
 
@@ -74,6 +82,7 @@ class GitCatalog:
             raw = yaml.load(content, Loader=CatalogLoader)
             return Manifest.model_validate(raw)
         except Exception as exc:
+            log.warning("catalog.manifest_invalid", path=path, error=type(exc).__name__)
             # Validation messages may contain input values. Expose only field paths.
             fields = getattr(exc, "errors", list)()
             paths = [str(e["loc"]) for e in fields]
@@ -82,7 +91,10 @@ class GitCatalog:
     def snapshot(self, sha: str) -> dict[str, Manifest]:
         """Return the revision in dependency order, reusing identical Git blobs."""
         if sha == self._sha:
+            log.debug("catalog.cache_hit", sha=sha, resources=len(self._catalog))
             return self._catalog
+        log.info("catalog.loading", sha=sha)
+        loaded = 0
         catalog = {}
         blobs = {}
         entries = self.run("ls-tree", "-rz", sha, "--", "catalogs/delta").split("\0")
@@ -96,6 +108,8 @@ class GitCatalog:
             manifest = self._blobs.get(blob)
             if manifest is None:
                 manifest = self._read_manifest(blob, path)
+                loaded += 1
+                log.info("catalog.manifest_loaded", sha=sha, resource=manifest.metadata.id)
             key = manifest.metadata.id
             if key in catalog:
                 raise CatalogError(f"duplicate resource ID {key}")
@@ -104,6 +118,7 @@ class GitCatalog:
         # Publish only a fully validated revision and discard blobs no longer in it.
         ordered = {key: catalog[key] for key in self.order(catalog)}
         self._sha, self._catalog, self._blobs = sha, ordered, blobs
+        log.info("catalog.loaded", sha=sha, loaded=loaded, reused=len(ordered) - loaded)
         return ordered
 
     @staticmethod

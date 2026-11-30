@@ -4,6 +4,7 @@
   "git_branch": "main",
   "git_cache": "/tmp/catalog-cache.git",
   "table_root": "s3://catalog-coordinator-test/staging",
+  "log_level": "INFO",
   "poll_seconds": 1,
   "approval_mode": "git",
   "writes_enabled": true,

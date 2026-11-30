@@ -36,6 +36,7 @@ class CoordinatorConfig(BaseModel):
     git_branch: str
     git_cache: Path = Path("/tmp/catalog.git")
     table_root: str
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     poll_seconds: float = Field(default=5, ge=0.1)
     approval_mode: Literal["git", "manual"] = "git"
     writes_enabled: bool = False

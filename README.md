@@ -27,6 +27,18 @@ The published ports bind to loopback. The credentials in [compose.yaml](compose.
 
 To upgrade an existing Compose stack, update the application checkout and run the same two commands above. Keep the PostgreSQL and MinIO volumes. The coordinator recognizes the previous local clone when its last processed commit belongs to the GitHub first-parent history. A divergent local history requires investigation.
 
+### Follow poll and migration logs
+
+The coordinator writes one JSON line per action to stdout. Both profiles use `INFO` by default. Follow the running coordinator and bucket initializer with:
+
+```bash
+docker compose logs -f --tail=100 coordinator local-init
+```
+
+In Kubernetes use `kubectl logs -f deployment/catalog-coordinator`. Every poll emits `poll.started` and a terminal `poll.finished` or `poll.failed` with the same `poll_id` and duration. `git.compared` shows the old and fetched SHAs and how many new revisions were found. An idle cycle finishes with `outcome="unchanged"`; `worker.scanned` reports the number of pending jobs. The poll and worker run independently, so their messages can interleave.
+
+For a migration, follow the SHA from `job.created` to `plan.generated`, then use the job ID to find the approval, each Delta operation, and verification. `operation.started` includes the column name for `ADD_COLUMN`. `plan.generated` includes block reason codes; the jobs API has the full plan. Each operation attempt has its own ID for following retries and recovery.
+
 ## Run a read-only preview
 
 Use Python 3.12, Git, and credentials with read/list access to the target storage. For the published SMS fixture, configure the intended S3-compatible endpoint and make the isolated test bucket available. A missing bucket or inaccessible prefix produces a blocked result.
@@ -52,6 +64,7 @@ Edit [deploy/config.json](deploy/config.json) in this repository to configure th
 | `table_root` | Permitted S3 prefix or absolute, symlink-free local directory. Each table must be a descendant. |
 | `poll_seconds`, `port` | Polling interval and HTTP listener port. If you change the port in Kubernetes, update the named container port in the Deployment too. |
 | `approval_mode` | `git` (default) records the approved commit SHA and plan digest automatically. Set `manual` to require a separate API review. |
+| `log_level` | Application verbosity: `DEBUG`, `INFO` (default), `WARNING`, or `ERROR`. `DEBUG` includes catalog cache hits and Delta inspection calls. |
 | `writes_enabled` | Both provided profiles set this to `true`. Set it to `false` for planning and inspection only. Omission defaults to `false`. |
 | `database_url_file`, `reviewer_tokens_file` | Paths to the PostgreSQL connection URL and reviewer-token JSON. Relative file paths resolve from the configuration file's directory. |
 | `s3` | Optional storage properties. Set `endpoint_url` and `region` for your Ceph endpoint, and `conditional_put` for the tested commit configuration. `allow_http` can enable an isolated HTTP test endpoint. An empty object uses the SDK defaults. |

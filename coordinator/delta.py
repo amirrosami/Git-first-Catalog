@@ -11,9 +11,12 @@ import boto3
 from deltalake import CommitProperties, DeltaTable, Schema
 from deltalake.exceptions import DeltaProtocolError, TableNotFoundError
 
+from .activity import ActivityLog
 from .config import S3Config
 from .models import Manifest, Operation, Plan, PropertyPolicy, Snapshot
 from .planner import DeltaPlanner
+
+log = ActivityLog(__name__)
 
 
 class Migrator(Protocol):
@@ -86,6 +89,7 @@ class DeltaMigrator:
         self.storage_options = boundary.s3.delta_options()
 
     def inspect(self, location: str) -> Snapshot:
+        log.debug("delta.inspecting")
         try:
             self.boundary.check(location)
             try:
@@ -95,8 +99,10 @@ class DeltaMigrator:
                     return Snapshot(status="OCCUPIED", reason="location contains objects")
                 return Snapshot(status="MISSING")
         except DeltaProtocolError:
+            log.warning("delta.unsupported_protocol")
             return Snapshot(status="UNSUPPORTED", reason="unsupported native protocol")
         except Exception as exc:  # noqa: BLE001 - unclassified storage failures must block create
+            log.warning("delta.inaccessible", error=type(exc).__name__)
             return Snapshot(status="INACCESSIBLE", reason=type(exc).__name__)
 
     @staticmethod
