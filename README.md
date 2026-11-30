@@ -6,7 +6,7 @@ The application and its desired state live in separate repositories. The SMS dem
 
 ## Run and test locally with Docker Compose
 
-From the repository root, use Docker Desktop or Docker Engine with Compose v2.23.1+ (Linux containers, AMD64 or ARM64). The first run downloads the images, the verified MinIO binary, and a local copy of the [test catalog](https://github.com/amirrosami/catalogs). Subsequent starts reuse the local catalog and data volumes.
+From the repository root, use Docker Desktop or Docker Engine with Compose v2.23.1+ (Linux containers, AMD64 or ARM64). Compose uses the locally installed `quay.io/minio/minio:latest` image. For a different local tag, set `MINIO_IMAGE=quay.io/minio/minio:<tag>` in the repository’s `.env` file. The MinIO service uses `pull_policy: never`. The first run obtains the other required images and a local copy of the [test catalog](https://github.com/amirrosami/catalogs). Subsequent starts reuse the local catalog and data volumes.
 
 ```bash
 docker compose up --build -d --wait

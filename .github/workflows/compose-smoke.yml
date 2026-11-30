@@ -9,6 +9,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Seed the runner's local MinIO image cache
+        run: docker build -f deploy/local/MinIO.Dockerfile -t quay.io/minio/minio:latest deploy/local
       - name: Start the local stack
         run: docker compose up --build -d --wait --wait-timeout 180
       - name: Verify the approved Delta migration

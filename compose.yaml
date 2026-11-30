@@ -30,9 +30,8 @@ services:
       retries: 30
 
   minio:
-    build:
-      context: deploy/local
-      dockerfile: MinIO.Dockerfile
+    image: ${MINIO_IMAGE:-quay.io/minio/minio:latest}
+    pull_policy: never
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: local-minio
