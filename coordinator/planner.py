@@ -49,12 +49,7 @@ class DeltaPlanner:
                 plan.reasons.append("LOGICAL_BINDING_CHANGED")
             if baseline["location"] != plan.location or baseline["table_id"] != actual.table_id:
                 plan.reasons.append("BINDING_CHANGED")
-            elif baseline["state"] != actual.model_dump() and (
-                actual.managed != desired
-                or baseline["state"]["special"] != actual.special
-                or baseline["state"]["protocol"] != actual.protocol
-                or baseline["state"]["features"] != actual.features
-            ):
+            elif self.has_drift(baseline, actual, desired):
                 plan.reasons.append("MANAGED_METADATA_DRIFT")
         if actual.status not in {"EXISTS", "MISSING"}:
             plan.reasons.append(actual.status)
@@ -105,6 +100,26 @@ class DeltaPlanner:
         if state != desired:
             plan.reasons.append("UNSUPPORTED_MANAGED_CHANGE")
         return self.classify(plan)
+
+    @staticmethod
+    def has_drift(baseline: dict, actual: Snapshot, desired: dict) -> bool:
+        previous = baseline["state"]
+        if (previous["special"], previous["protocol"], previous["features"]) != (
+            actual.special,
+            actual.protocol,
+            actual.features,
+        ):
+            return True
+        # A supported property is owned only after Git declares it for this resource.
+        owned = baseline["manifest"]["spec"].get("properties", {}).keys() | desired["properties"].keys()
+
+        def managed_fields(state):
+            if state is None:
+                return None
+            return {**state, "properties": {k: v for k, v in state["properties"].items() if k in owned}}
+
+        live = managed_fields(actual.managed)
+        return live != managed_fields(previous["managed"]) and live != desired
 
     def plan_columns(self, plan, manifest, state, desired, baseline):
         wanted = {field["name"]: field for field in desired["columns"]}

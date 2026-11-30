@@ -51,6 +51,23 @@ def test_unset_requires_executor_and_prior_git_ownership(pilot):
     assert "SPARK_DDL_EXECUTOR_REQUIRED" in plan["reasons"]
 
 
+def test_external_retention_change_does_not_block_git_column(pilot):
+    spec = pilot.bootstrap()
+    table = DeltaTable(spec["spec"]["location"])
+    table.alter.set_table_properties({"delta.logRetentionDuration": "interval 55 days"})
+    spec["spec"]["columns"].append({"name": "source", "type": "string"})
+    pilot.commit(spec)
+    pilot.tick()
+    assert pilot.job()["status"] == "WAITING_APPROVAL"
+    assert [op["kind"] for op in pilot.job()["plan"]["operations"]] == ["ADD_COLUMN"]
+    pilot.decide()
+    pilot.service.execute()
+    assert pilot.job()["status"] == "VERIFIED"
+    assert DeltaTable(spec["spec"]["location"]).metadata().configuration == {
+        "delta.logRetentionDuration": "interval 55 days"
+    }
+
+
 @pytest.mark.skipif(
     not os.getenv("SPARK_CONNECT_TEST_URL"), reason="requires an isolated Spark Delta endpoint"
 )

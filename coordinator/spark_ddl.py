@@ -47,6 +47,7 @@ class SparkDeltaDDL:
         statement = self.statement(location, op)
         session = self.session_class.builder.remote(self.url).create()
         try:
+            session.conf.set("spark.sql.variable.substitute", "false")
             details = session.sql(f"DESCRIBE DETAIL {self.relation(location)}").first()
             if details["id"] != table_id:
                 raise ValueError("Spark and the coordinator resolved different physical tables")
