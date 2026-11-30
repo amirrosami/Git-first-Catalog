@@ -4,8 +4,10 @@ import time
 
 import pytest
 from deltalake import DeltaTable, Field
+from fastapi.testclient import TestClient
 from sqlalchemy import update
 
+from coordinator.api import build_api
 from coordinator.catalog import CatalogError
 from coordinator.schema import watch
 
@@ -30,8 +32,17 @@ def test_running_coordinator_applies_main_and_merged_column(pilot):
             time.sleep(0.05)
         pytest.fail(f"Git revision {sha} was not physically verified")
 
-    pilot.service.start()
-    try:
+    def wait_for_background_poll():
+        previous = pilot.service.last_success["git"]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if pilot.service.last_success["git"] != previous:
+                return
+            time.sleep(0.02)
+        pytest.fail("service did not poll Git again")
+
+    # Opening the service starts its normal application lifespan, as in the container.
+    with TestClient(build_api(pilot.service)):
         wait_verified(initial)
         native = DeltaTable(location)
         assert native.version() == 0
@@ -39,7 +50,7 @@ def test_running_coordinator_applies_main_and_merged_column(pilot):
         pilot.git("switch", "-qc", "propose-column")
         columns.append({"name": "ingest_source", "type": "string", "nullable": True})
         proposal = pilot.commit(spec)
-        pilot.service.poll()
+        wait_for_background_poll()
         assert [r["sha"] for r in pilot.client.get("/releases").json()] == [initial]
         pilot.git("switch", "-q", "main")
         pilot.git("merge", "--no-ff", "-m", "Merge ingest_source", proposal)
@@ -51,15 +62,44 @@ def test_running_coordinator_applies_main_and_merged_column(pilot):
         assert [(r["actor"], r["digest"]) for r in detail["reviews"]] == [
             ("git:" + merged, job["digest"])
         ]
-        for _ in range(2):
-            pilot.tick()
+        wait_for_background_poll()
         native = DeltaTable(location)
         assert native.version() == 1
         assert native.metadata().id == table_id
         assert [(f.name, f.nullable) for f in native.schema().fields][-1] == ("ingest_source", True)
         assert pilot.job()["id"] == job["id"]
-    finally:
-        pilot.service.close()
+
+
+def test_poll_loads_only_changed_manifest_blobs(pilot, monkeypatch):
+    sms, calls = pilot.spec(), pilot.spec("calls")
+    pilot.commit(sms, calls)
+    git = pilot.service.catalog
+    commands = []
+    run = git.run
+
+    def record(*args):
+        commands.append(args)
+        return run(*args)
+
+    monkeypatch.setattr(git, "run", record)
+    pilot.service.poll()
+    assert sum(args[0] == "cat-file" for args in commands) == 2
+
+    commands.clear()
+    pilot.service.poll()
+    assert any(args[0] == "fetch" for args in commands)
+    assert not any(args[0] in {"ls-tree", "cat-file"} for args in commands)
+
+    commands.clear()
+    sms["spec"]["columns"].append({"name": "ingest_source", "type": "string"})
+    pilot.commit(sms)
+    pilot.service.poll()
+    changed_blob = pilot.git("rev-parse", "HEAD:catalogs/delta/sms.yaml")
+    assert [args for args in commands if args[0] == "cat-file"] == [("cat-file", "blob", changed_blob)]
+    release = pilot.client.get("/releases").json()[0]
+    assert [
+        job["resource"] for job in pilot.client.get(f"/releases/{release['id']}").json()["jobs"]
+    ] == ["sms"]
 
 
 @pytest.mark.parametrize("pilot", ["git"], indirect=True)

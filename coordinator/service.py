@@ -65,17 +65,17 @@ class Coordinator:
             for sha in revisions or [head]:
                 try:
                     catalog = self.catalog.snapshot(sha)
-                    ordered = {key: catalog[key] for key in self.catalog.order(catalog)}
-                    self.boundary.validate_catalog(ordered)
+                    self.boundary.validate_catalog(catalog)
                 except ValueError as exc:
                     self.ledger.enqueue(sha, {}, issue=str(exc))
                     if sha == head:
                         self.synced.clear()
                         return
                     continue
-                self.ledger.enqueue(sha, ordered)
+                if sha != base:
+                    self.ledger.enqueue(sha, catalog)
                 if sha == head:
-                    for manifest in ordered.values():
+                    for manifest in catalog.values():
                         self.worker.check_observation(head, manifest)
             self.synced.set()
 

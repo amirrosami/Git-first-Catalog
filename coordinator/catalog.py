@@ -27,6 +27,9 @@ class GitCatalog:
         self.remote = remote
         self.branch = branch
         self.cache = cache
+        self._sha: str | None = None
+        self._catalog: dict[str, Manifest] = {}
+        self._blobs: dict[str, Manifest] = {}
         self.cache.mkdir(parents=True, exist_ok=True)
         self.run("init", "--bare", "--quiet")
         self.run("check-ref-format", "refs/heads/" + branch)
@@ -65,30 +68,43 @@ class GitCatalog:
             raise CatalogError("approved branch history diverged; operator resynchronization required")
         return list(reversed(history))
 
+    def _read_manifest(self, blob: str, path: str) -> Manifest:
+        content = self.run("cat-file", "blob", blob)
+        try:
+            raw = yaml.load(content, Loader=CatalogLoader)
+            return Manifest.model_validate(raw)
+        except Exception as exc:
+            # Validation messages may contain input values. Expose only field paths.
+            fields = getattr(exc, "errors", list)()
+            paths = [str(e["loc"]) for e in fields]
+            raise CatalogError(f"invalid {path} ({type(exc).__name__}) {' '.join(paths)}") from exc
+
     def snapshot(self, sha: str) -> dict[str, Manifest]:
+        """Return the revision in dependency order, reusing identical Git blobs."""
+        if sha == self._sha:
+            return self._catalog
         catalog = {}
+        blobs = {}
         entries = self.run("ls-tree", "-rz", sha, "--", "catalogs/delta").split("\0")
         for entry in filter(None, entries):
             info, path = entry.split("\t", 1)
             if not path.endswith((".yaml", ".yml")):
                 continue
-            if info.split()[0] not in {"100644", "100755"}:
+            mode, _, blob = info.split()
+            if mode not in {"100644", "100755"}:
                 raise CatalogError("catalog manifest must be a regular file")
-            content = self.run("cat-file", "blob", info.split()[2])
-            try:
-                raw = yaml.load(content, Loader=CatalogLoader)
-                manifest = Manifest.model_validate(raw)
-            except Exception as exc:
-                # Validation messages may contain input values. Expose only field paths.
-                fields = getattr(exc, "errors", list)()
-                paths = [str(e["loc"]) for e in fields]
-                raise CatalogError(f"invalid {path} ({type(exc).__name__}) {' '.join(paths)}") from exc
+            manifest = self._blobs.get(blob)
+            if manifest is None:
+                manifest = self._read_manifest(blob, path)
             key = manifest.metadata.id
             if key in catalog:
                 raise CatalogError(f"duplicate resource ID {key}")
             catalog[key] = manifest
-        self.order(catalog)
-        return catalog
+            blobs[blob] = manifest
+        # Publish only a fully validated revision and discard blobs no longer in it.
+        ordered = {key: catalog[key] for key in self.order(catalog)}
+        self._sha, self._catalog, self._blobs = sha, ordered, blobs
+        return ordered
 
     @staticmethod
     def order(catalog: dict[str, Manifest]) -> list[str]:

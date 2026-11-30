@@ -1,6 +1,6 @@
 # Git-first catalog deployment coordinator
 
-A commit on the configured Git branch authorizes the desired state. On startup and at each polling interval, the coordinator fetches that branch, compares the declarations with live Delta metadata, plans supported changes, applies them when writes are enabled, and verifies the result. The first release covers physical Delta migrations in an isolated, single-writer staging environment.
+A commit on the configured Git branch authorizes the desired state. On startup and at each polling interval, the coordinator fetches that branch, compares the declarations with live Delta metadata, plans supported changes, applies them when writes are enabled, and verifies the result. The first poll loads the branch’s current catalog. On later commits, the coordinator reads only new or edited manifest contents and detects removed declarations. Polls at the same revision reuse the validated catalog and continue checking live table metadata. The first release covers physical Delta migrations in an isolated, single-writer staging environment.
 
 The application and its desired state live in separate repositories. The SMS demo started with two columns. Its merged example adds the nullable string field `ingest_source`. [Desired-state repository](https://github.com/amirrosami/catalogs) · [Sample catalog change](https://github.com/amirrosami/catalogs/pull/1)
 
