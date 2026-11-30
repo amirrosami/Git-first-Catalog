@@ -48,7 +48,7 @@ class Ledger:
             )
             yield conn if locked else None
 
-    def observe(self, repo: str, branch: str, sha: str) -> str | None:
+    def observe(self, repo: str, branch: str, sha: str, revisions) -> str | None:
         with self.engine.begin() as conn:
             stmt = pg_insert(watch).values(
                 env=self.env, repo=repo, branch=branch, observed=sha, last_poll=utcnow()
@@ -56,7 +56,19 @@ class Ledger:
             conn.execute(stmt.on_conflict_do_nothing())
             row = one(conn, select(watch).where(watch.c.env == self.env).with_for_update())
             if (row["repo"], row["branch"]) != (repo, branch):
-                raise Conflict("environment already bound to a different Git source")
+                # The original Compose release polled a one-time clone. Only adopt its
+                # upstream when the existing cursor belongs to the fetched main history.
+                legacy = (self.env, row["repo"], row["branch"], repo, branch) == (
+                    "local",
+                    "/home/coordinator/catalogs",
+                    "main",
+                    "https://github.com/amirrosami/catalogs.git",
+                    "main",
+                )
+                if not legacy:
+                    raise Conflict("environment already bound to a different Git source")
+                revisions(row["enqueued"], sha)
+                conn.execute(update(watch).where(watch.c.env == self.env).values(repo=repo))
             conn.execute(
                 update(watch).where(watch.c.env == self.env).values(observed=sha, last_poll=utcnow())
             )

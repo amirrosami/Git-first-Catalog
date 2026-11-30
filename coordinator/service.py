@@ -20,6 +20,7 @@ class Coordinator:
         reviewers: dict[str, str],
         writable: bool,
         interval: float = 5,
+        approval_mode: str = "git",
     ):
         self.catalog = catalog
         self.ledger = ledger
@@ -27,8 +28,12 @@ class Coordinator:
         self.reviewers = reviewers
         self.interval = interval
         self.worker = ExecutionWorker(
-            ledger, {("platform.example.io/v1", "DeltaTable"): DeltaMigrator(boundary)}, writable
+            ledger,
+            {("platform.example.io/v1", "DeltaTable"): DeltaMigrator(boundary)},
+            writable,
+            approval_mode,
         )
+        self.synced = threading.Event()
         self.stop = threading.Event()
         self.threads = []
         self.last_success = {"git": None, "worker": None}
@@ -45,6 +50,7 @@ class Coordinator:
             reviewers,
             config.writes_enabled,
             config.poll_seconds,
+            config.approval_mode,
         )
 
     def poll(self):
@@ -52,20 +58,34 @@ class Coordinator:
             if guard is None:
                 return
             head = self.catalog.fetch()
-            base = self.ledger.observe(self.catalog.remote, self.catalog.branch, head)
-            for sha in self.catalog.revisions(base, head):
+            base = self.ledger.observe(
+                self.catalog.remote, self.catalog.branch, head, self.catalog.revisions
+            )
+            revisions = self.catalog.revisions(base, head)
+            for sha in revisions or [head]:
                 try:
                     catalog = self.catalog.snapshot(sha)
                     ordered = {key: catalog[key] for key in self.catalog.order(catalog)}
                     self.boundary.validate_catalog(ordered)
                 except ValueError as exc:
                     self.ledger.enqueue(sha, {}, issue=str(exc))
+                    if sha == head:
+                        self.synced.clear()
+                        return
                     continue
                 self.ledger.enqueue(sha, ordered)
+                if sha == head:
+                    for manifest in ordered.values():
+                        self.worker.check_observation(head, manifest)
+            self.synced.set()
+
+    def execute(self):
+        if self.synced.is_set():
+            self.worker.tick()
 
     def start(self):
         self.ledger.upgrade()
-        for name, task in (("git", self.poll), ("worker", self.worker.tick)):
+        for name, task in (("git", self.poll), ("worker", self.execute)):
             thread = threading.Thread(target=self._loop, args=(name, task), daemon=True)
             thread.start()
             self.threads.append(thread)
@@ -78,6 +98,8 @@ class Coordinator:
                 self.loop_errors.pop(name, None)
             except Exception as exc:  # noqa: BLE001 - isolate independent service loops
                 # Git URLs and provider exceptions may contain credentials.
+                if name == "git":
+                    self.synced.clear()
                 self.loop_errors[name] = type(exc).__name__
                 logging.getLogger(__name__).error("%s loop failed (%s)", name, type(exc).__name__)
             self.stop.wait(self.interval)

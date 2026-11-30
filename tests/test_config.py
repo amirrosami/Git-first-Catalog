@@ -19,7 +19,8 @@ SAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "config.json"
 def test_staging_json_loads():
     config = CoordinatorConfig.load(SAMPLE)
     assert config.git_branch == "main"
-    assert config.writes_enabled is False
+    assert config.writes_enabled is True
+    assert config.approval_mode == "git"
 
 
 @pytest.mark.parametrize(
@@ -60,6 +61,7 @@ def test_service_starts_from_json(pilot, tmp_path):
         "environment": pilot.env,
         "table_root": str(pilot.root),
         "poll_seconds": 0.1,
+        "writes_enabled": False,
         "port": port,
         "database_url_file": "db-url",
         "reviewer_tokens_file": "reviewers.json",

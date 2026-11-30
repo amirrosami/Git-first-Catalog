@@ -1,4 +1,4 @@
-# Local-only stack. Service data and the user's local catalog clone survive restarts.
+# Local-only stack. The ledger and Delta data survive restarts.
 name: git-catalog-local
 
 x-app: &app
@@ -50,7 +50,6 @@ services:
         condition: service_started
     volumes:
       - ./deploy/local:/opt/catalog-local:ro
-      - local-catalog:/home/coordinator
 
   coordinator:
     <<: *app
@@ -64,7 +63,6 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./deploy/local:/opt/catalog-local:ro
-      - local-catalog:/home/coordinator:ro
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8080/health/ready', timeout=2).close()"]
       interval: 3s
@@ -82,4 +80,3 @@ configs:
 volumes:
   postgres-data:
   minio-data:
-  local-catalog:

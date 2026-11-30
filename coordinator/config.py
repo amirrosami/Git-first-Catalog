@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -36,6 +37,7 @@ class CoordinatorConfig(BaseModel):
     git_cache: Path = Path("/tmp/catalog.git")
     table_root: str
     poll_seconds: float = Field(default=5, ge=0.1)
+    approval_mode: Literal["git", "manual"] = "git"
     writes_enabled: bool = False
     port: int = Field(default=8080, ge=1, le=65535)
     database_url_file: Path

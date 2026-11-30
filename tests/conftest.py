@@ -33,7 +33,7 @@ def db_url(tmp_path_factory):
 
 
 class Pilot:
-    def __init__(self, tmp: Path, url: str):
+    def __init__(self, tmp: Path, url: str, approval_mode: str = "manual"):
         self.repo = tmp / "repo"
         self.repo.mkdir()
         self.git("init", "-q", "-b", "main")
@@ -52,6 +52,7 @@ class Pilot:
             StorageBoundary(str(self.root)),
             {"tester": "test-token"},
             True,
+            approval_mode=approval_mode,
         )
         self.client = TestClient(build_api(self.service, background=False))
         self.client.headers.update({"Authorization": "Bearer test-token"})
@@ -123,8 +124,8 @@ class Pilot:
 
 
 @pytest.fixture
-def pilot(tmp_path, db_url):
-    sample = Pilot(tmp_path, db_url)
+def pilot(tmp_path, db_url, request):
+    sample = Pilot(tmp_path, db_url, getattr(request, "param", "manual"))
     try:
         yield sample
     finally:

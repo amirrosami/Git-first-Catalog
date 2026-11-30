@@ -1,9 +1,7 @@
-"""Prepare the local catalog clone and MinIO bucket before the coordinator starts."""
+"""Prepare the local MinIO bucket before the coordinator starts."""
 
-import subprocess
 import time
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 import boto3
@@ -12,46 +10,10 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 
 from coordinator.config import CoordinatorConfig
 
-SEED_REPOSITORY = "https://github.com/amirrosami/catalogs.git"
-
 
 class LocalStack:
     def __init__(self, config: CoordinatorConfig):
         self.config = config
-
-    def ensure_catalog(self):
-        location = Path(self.config.git_remote)
-        if location.exists():
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(location),
-                    "rev-parse",
-                    "--verify",
-                    f"refs/heads/{self.config.git_branch}",
-                ],
-                check=True,
-            )
-            return
-        # Publish the clone only after it is complete, so a failed bootstrap can retry.
-        with TemporaryDirectory(dir=location.parent) as tmp:
-            clone = Path(tmp) / "catalogs"
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--single-branch",
-                    "--branch",
-                    self.config.git_branch,
-                    "--",
-                    SEED_REPOSITORY,
-                    str(clone),
-                ],
-                check=True,
-                timeout=120,
-            )
-            clone.rename(location)
 
     def ensure_bucket(self):
         bucket = urlparse(self.config.table_root).netloc
@@ -78,5 +40,4 @@ class LocalStack:
 
 if __name__ == "__main__":
     stack = LocalStack(CoordinatorConfig.load(Path(__file__).with_name("config.json")))
-    stack.ensure_catalog()
     stack.ensure_bucket()

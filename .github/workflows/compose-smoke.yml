@@ -11,9 +11,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: Seed the runner's local MinIO image cache
         run: docker build -f deploy/local/MinIO.Dockerfile -t quay.io/minio/minio:latest deploy/local
-      - name: Start the local stack
-        run: docker compose up --build -d --wait --wait-timeout 180
-      - name: Verify the approved Delta migration
+      - name: Create and verify the two-column table using the former Compose source
+        run: |
+          git clone --bare https://github.com/amirrosami/catalogs.git "$RUNNER_TEMP/catalogs.git"
+          git -C "$RUNNER_TEMP/catalogs.git" update-ref refs/heads/main 58443a00dc8b7f65b25eca017ff57ed40d0b3777
+          jq '.git_remote = "/home/coordinator/catalogs"' deploy/local/config.json > "$RUNNER_TEMP/legacy.json"
+          cat > "$RUNNER_TEMP/legacy.yaml" <<'YAML'
+          services:
+            coordinator:
+              environment:
+                GIT_CONFIG_COUNT: "1"
+                GIT_CONFIG_KEY_0: safe.directory
+                GIT_CONFIG_VALUE_0: /home/coordinator/catalogs
+              volumes:
+                - ${RUNNER_TEMP}/catalogs.git:/home/coordinator/catalogs:ro
+                - ${RUNNER_TEMP}/legacy.json:/opt/catalog-local/config.json:ro
+          YAML
+          docker compose -f compose.yaml -f "$RUNNER_TEMP/legacy.yaml" up --build -d --wait --wait-timeout 180
+          docker compose exec -T coordinator python /opt/catalog-local/smoke.py | tee "$RUNNER_TEMP/before"
+          grep -F 'Delta version 0,' "$RUNNER_TEMP/before"
+      - name: Upgrade the running stack to poll GitHub with its existing volumes
+        run: docker compose up -d --wait --wait-timeout 180
+      - name: Verify automatic reconciliation against GitHub main
         run: docker compose exec -T coordinator python /opt/catalog-local/smoke.py
       - name: Verify persistence after restart
         run: |

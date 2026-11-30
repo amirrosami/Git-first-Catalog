@@ -7,14 +7,70 @@ from sqlalchemy import select, text
 from .delta import Migrator, matches
 from .ledger import Conflict, Ledger, one
 from .models import Manifest, Plan
-from .schema import events, jobs, reviews
+from .schema import events, jobs, releases, reviews
 
 
 class ExecutionWorker:
-    def __init__(self, ledger: Ledger, registry: dict[tuple[str, str], Migrator], writable: bool):
+    def __init__(
+        self,
+        ledger: Ledger,
+        registry: dict[tuple[str, str], Migrator],
+        writable: bool,
+        approval_mode: str = "git",
+    ):
         self.ledger = ledger
         self.registry = registry
         self.writable = writable
+        self.git_approval = approval_mode == "git"
+        self.active = ["RUNNING", "QUEUED", "READY"]
+        if self.git_approval:
+            self.active.append("WAITING_APPROVAL")
+
+    def check_observation(self, head: str, manifest: Manifest):
+        """Requeue a settled resource only when the observed physical state has changed."""
+        with self.ledger.engine.begin() as conn:
+            row = one(
+                conn,
+                select(jobs)
+                .where(jobs.c.env == self.ledger.env, jobs.c.resource == manifest.metadata.id)
+                .order_by(jobs.c.id.desc())
+                .limit(1)
+                .with_for_update(),
+            )
+            if not row or row["status"] not in {"VERIFIED", "BLOCKED", "STALE"} or not row["plan"]:
+                return
+            previous = row["plan"]["actual"]
+            if row["status"] == "VERIFIED":
+                previous = self.ledger.baseline(conn, manifest.metadata.id)["state"]
+            adapter = self.registry[(manifest.apiVersion, manifest.kind)]
+            if (
+                row["status"] != "STALE"
+                and adapter.inspect(manifest.spec.location).model_dump() == previous
+            ):
+                return
+            release = conn.scalar(
+                select(releases.c.id).where(releases.c.env == self.ledger.env, releases.c.sha == head)
+            )
+            replacement = conn.scalar(
+                jobs.insert()
+                .values(
+                    release_id=release,
+                    env=self.ledger.env,
+                    resource=manifest.metadata.id,
+                    manifest=manifest.model_dump(),
+                    status="QUEUED",
+                )
+                .returning(jobs.c.id)
+            )
+            if row["status"] in {"BLOCKED", "STALE"}:
+                self.ledger.state(conn, row["id"], "SUPERSEDED", superseded_by=replacement)
+
+    def record_git_decision(self, conn, job, plan):
+        conn.execute(
+            reviews.insert().values(
+                job=job, digest=plan.fingerprint, actor="git:" + plan.sha, decision="APPROVE"
+            )
+        )
 
     def tick(self):
         with self.ledger.lock("worker") as guard:
@@ -23,9 +79,7 @@ class ExecutionWorker:
             with self.ledger.engine.connect() as conn:
                 pending = conn.scalars(
                     select(jobs.c.id)
-                    .where(
-                        jobs.c.env == self.ledger.env, jobs.c.status.in_(["RUNNING", "QUEUED", "READY"])
-                    )
+                    .where(jobs.c.env == self.ledger.env, jobs.c.status.in_(self.active))
                     .order_by(jobs.c.id)
                 ).all()
             for job in pending:
@@ -34,7 +88,7 @@ class ExecutionWorker:
     def _process(self, guard, job: int):
         with self.ledger.engine.begin() as conn:
             row = self.ledger.job(conn, job, lock=True)
-            if row["status"] not in {"QUEUED", "READY", "RUNNING"}:
+            if row["status"] not in self.active:
                 return
             earlier = conn.scalar(
                 select(jobs.c.id)
@@ -57,6 +111,9 @@ class ExecutionWorker:
                     plan.reasons.append("PHYSICAL_OWNERSHIP_CONFLICT")
                     plan.risk = "REVIEW_BLOCKER"
                 status = "BLOCKED" if plan.reasons else "WAITING_APPROVAL"
+                if self.git_approval and plan.operations and not plan.reasons:
+                    self.record_git_decision(conn, job, plan)
+                    status = "READY"
                 self.ledger.state(
                     conn,
                     job,
@@ -77,6 +134,12 @@ class ExecutionWorker:
             plan = Plan.model_validate(row["plan"])
             if plan.fingerprint != row["digest"]:
                 raise Conflict("stored plan digest mismatch")
+            if row["status"] == "WAITING_APPROVAL":
+                # Carry forward eligible plans saved before switching to Git authorization.
+                if plan.reasons or not plan.operations:
+                    self.ledger.state(conn, job, "BLOCKED", "ineligible persisted plan")
+                    return
+                self.record_git_decision(conn, job, plan)
             if self.ledger.binding_conflict(conn, row):
                 self.ledger.state(conn, job, "RECOVERY_REQUIRED", "physical ownership conflict")
                 return
